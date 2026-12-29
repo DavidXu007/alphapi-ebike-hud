@@ -1,0 +1,11 @@
+* text=auto
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.bin binary
+*.ttf binary
+*.ttc binary
+*.apk binary
+*.keystore binary
+firmware/fonts/HZK16 binary

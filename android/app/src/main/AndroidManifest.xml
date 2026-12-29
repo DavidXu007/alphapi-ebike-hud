@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.ebike.bridge">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- vivo/OriginOS 后台冻结防护：唤醒锁 + 常驻悬浮窗保持进程可见 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- 数据源 B：读取高德导航通知（vivo 灵动岛/原子通知），本机主数据源 -->
+    <uses-permission android:name="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" />
+    <!-- 数据源 C：真实车速 + 方位角 -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <application
+        android:allowBackup="true"
+        android:label="EbikeBridge"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 更新板子应用层程序：选本地 .py 上传到板子 /upload -->
+        <activity
+            android:name=".FirmwareUpdateActivity"
+            android:exported="false" />
+
+        <!-- 前台服务：动态注册广播接收器 + 保活 -->
+        <service
+            android:name=".BridgeService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="navigation_data_bridge" />
+        </service>
+
+        <!-- 数据源 B：高德导航通知监听（本机主数据源）。
+             高德手机版在导航态下不发标准广播，但会推系统通知/原子通知。
+             需用户在「设置 → 通知使用权」里授权一次。 -->
+        <service
+            android:name=".NavNotificationListener"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- 数据源 D（试验性）：无障碍读 vivo 灵动岛/SystemUI 文字。
+             vivo 把胶囊通知 showNotify=false 完全隔离，通知监听拿不到，
+             改试 AccessibilityService 遍历可访问节点树。需用户在系统设置里开启一次。
+             配置在 onServiceConnected 里动态 setServiceInfo，无需 res/xml。 -->
+        <service
+            android:name=".SuperxAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+        </service>
+
+        <!-- 静态注册作为兜底（Android 8+ 隐式广播受限，主要靠上面的动态注册） -->
+        <receiver
+            android:name=".AmapReceiver"
+            android:exported="true"
+            android:priority="2147483647">
+            <intent-filter>
+                <action android:name="AUTONAVI_STANDARD_BROADCAST_SEND" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 开机 / 应用更新后自动拉起前台服务 -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

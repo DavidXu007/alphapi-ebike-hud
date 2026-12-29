@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+firmware/sim/out/
+android/app/build/
+android/build-work/
+*.apk
+*.keystore
+*.jks
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+*conflicted copy*
