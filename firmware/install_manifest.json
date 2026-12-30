@@ -1,0 +1,16 @@
+{
+  "note": "板端安装清单：[仓库内相对路径, 板上路径]。由 firmware/install.py 读取。",
+  "files": [
+    ["/lib/_board.py", "_board.py"],
+    ["/lib/_zh.py", "_zh.py"],
+    ["/lib/_zhstr.py", "_zhstr.py"],
+    ["/lib/_font6x12.py", "_font6x12.py"],
+    ["/apps/_fontbig.py", "_fontbig.py"],
+    ["/config_ap.py", "config_ap.py"],
+    ["/hud.py", "hud.py"],
+    ["/main.py", "main.py"],
+    ["/HZK16", "fonts/HZK16"]
+  ],
+  "mkdirs": [":/lib", ":/apps"],
+  "fresh": []
+}

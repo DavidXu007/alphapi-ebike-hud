@@ -63,6 +63,8 @@ alphapi-ebike-hud/
 │   ├── _zh.py/_zhstr.py      #   GB2312 点阵渲染（板载 /HZK16）
 │   ├── _fontbig.py/_font6x12.py  # 数字大字 / ASCII 小字点阵
 │   ├── fonts/HZK16           #   16×16 中文字库（放到板子根目录 /HZK16）
+│   ├── install.py            #   USB 一键安装（mpremote，逐文件 CRC32 校验）
+│   ├── install_manifest.json #   安装清单：板上路径 ↔ 仓库内文件
 │   ├── make_boot_splash.py   #   把任意图片转成 160×128 RGB565 开机图 boot_splash.bin
 │   ├── preview_hud.py        #   PC 端快速预览（PIL 近似绘制，仅看布局）
 │   └── sim/sim_hud.py        #   PC 端仿真：桩掉 MicroPython 模块后真跑 hud.py/main.py 并导出 PNG
@@ -98,11 +100,27 @@ alphapi-ebike-hud/
 
 ## 固件安装
 
-首次（或系统层损坏需要重刷）用 USB + `mpremote`；之后日常更新走维护模式 Wi‑Fi 上传即可。
+首次（或系统层损坏需要重刷）用 USB 安装；之后日常更新走维护模式 Wi‑Fi 上传即可。
+
+**一键安装（推荐）**：`firmware/` 里自带 `install.py` 和 `install_manifest.json`：
+
+```bash
+pip install mpremote pyserial
+cd firmware
+python install.py COM3            # 串口号按实际改；Linux 如 /dev/ttyACM0；也可用环境变量 MP_PORT
+python install.py --dry-run       # 只看会传哪些文件，不连板子
+```
+
+脚本会按清单把公共库传到 `/lib`、`_fontbig.py` 传到 `/apps`、主程序传到 `/`、字库传到 `/HZK16`，每个文件传完校验长度 + CRC32（不一致自动分块重传），最后复位板子。
+
+**手动安装（等价于 `install.py` 做的事）**：
 
 ```bash
 # 在 firmware/ 目录下，把公共库放到板子 /lib，主程序放到板子 /，字库放到根目录
-mpremote connect COMx fs cp _board.py _zh.py _zhstr.py _fontbig.py _font6x12.py :/lib/
+mpremote connect COMx fs mkdir :/lib        # 已存在会报错，忽略
+mpremote connect COMx fs mkdir :/apps
+mpremote connect COMx fs cp _board.py _zh.py _zhstr.py _font6x12.py :/lib/
+mpremote connect COMx fs cp _fontbig.py :/apps/
 mpremote connect COMx fs cp fonts/HZK16 :/HZK16
 mpremote connect COMx fs cp config_ap.py hud.py main.py :/
 mpremote connect COMx reset
