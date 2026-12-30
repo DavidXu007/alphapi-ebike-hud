@@ -223,7 +223,7 @@ public class MainActivity extends Activity {
 
     /** 骑行后查看落盘的采集日志（出门不用带电脑，日志已自动写到手机文件）。 */
     private void showCapsuleLog() {
-        String text = CapsuleLog.read(this, 30000);
+        String text = CapsuleLog.read(this, CapsuleLog.SHARE_CHARS);
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextSize(11);
@@ -272,7 +272,7 @@ public class MainActivity extends Activity {
             Intent i = new Intent(Intent.ACTION_SEND);
             i.setType("text/plain");
             i.putExtra(Intent.EXTRA_SUBJECT, "EbikeBridge 采集日志");
-            i.putExtra(Intent.EXTRA_TEXT, CapsuleLog.read(this, 30000));
+            i.putExtra(Intent.EXTRA_TEXT, CapsuleLog.read(this, CapsuleLog.SHARE_CHARS));
             startActivity(Intent.createChooser(i, "分享采集日志"));
         } catch (Exception e) {
             Toast.makeText(this, "分享失败：" + e, Toast.LENGTH_LONG).show();

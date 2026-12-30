@@ -34,8 +34,12 @@ import java.util.Locale;
 public final class CapsuleLog {
     private static final String TAG = "EbikeBridge";
     private static final String NAME = "capsule.log";
-    private static final long MAX_BYTES = 400 * 1024;
+    /** v3.22：单文件上限提到 1MB；超过时不再整份清空，而是保留最后 KEEP_BYTES 字节（相位事件不再丢）。 */
+    private static final long MAX_BYTES = 1024 * 1024;
+    private static final long KEEP_BYTES = 400 * 1024;
     private static final long DEDUP_MS = 60000;
+    /** v3.22：界面查看 / 分享时保留的尾部字数（原 30000；日志更细后 30000 只够十几分钟骑行）。 */
+    public static final int SHARE_CHARS = 60000;
 
     private static String lastBlock = "";
     private static long lastAt = 0;
@@ -82,11 +86,30 @@ public final class CapsuleLog {
         try {
             File f = file(c);
             if (f.exists() && f.length() > MAX_BYTES) {
-                f.delete();
-                FileOutputStream os0 = new FileOutputStream(f, true);
-                os0.write(("--- 日志超过 400KB，已自动清空重新采集 ---\n")
-                        .getBytes("UTF-8"));
-                os0.close();
+                // v3.22：保留最后 KEEP_BYTES 字节，前面截掉；不再整份清空
+                try {
+                    java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "rw");
+                    long len = raf.length();
+                    byte[] tail = new byte[(int) KEEP_BYTES];
+                    raf.seek(len - KEEP_BYTES);
+                    raf.readFully(tail);
+                    int start = 0;
+                    while (start < tail.length && (tail[start] & 0xFF) != '\n') start++; // 从下一行开始
+                    if (start < tail.length) start++;
+                    raf.seek(0);
+                    raf.setLength(0);
+                    raf.write(("--- 日志超过 1MB，已截去前 " + ((len - KEEP_BYTES) / 1024)
+                            + "KB，保留最近 400KB ---\n").getBytes("UTF-8"));
+                    raf.write(tail, start, tail.length - start);
+                    raf.close();
+                } catch (Exception e) {
+                    // 兜底：退回旧的整份清空
+                    f.delete();
+                    FileOutputStream os0 = new FileOutputStream(f, true);
+                    os0.write(("--- 日志超过上限且截尾失败，已清空重新采集 ---\n")
+                            .getBytes("UTF-8"));
+                    os0.close();
+                }
             }
             FileOutputStream os = new FileOutputStream(f, true);
             os.write(s.getBytes("UTF-8"));
@@ -169,14 +192,14 @@ public final class CapsuleLog {
             body = "# EbikeBridge 采集日志\n\n"
                     + "- 导出时间：" + when + "\n"
                     + "- 原始大小：" + size + " 字节" + (empty ? "（空）" : "") + "\n"
-                    + "- App 版本：v3.21\n\n"
+                    + "- App 版本：v3.23\n\n"
                     + "## 诊断速查\n\n```\n" + GUIDE + "```\n\n"
                     + "## 日志正文\n\n```\n" + raw + "\n```\n";
         } else {
             body = "EbikeBridge 采集日志\n"
                     + "导出时间：" + when + "\n"
                     + "原始大小：" + size + " 字节" + (empty ? "（空）" : "") + "\n"
-                    + "App 版本：v3.21\n\n"
+                    + "App 版本：v3.23\n\n"
                     + "================ 诊断速查 ================\n"
                     + GUIDE
                     + "\n================ 日志正文 ================\n"
@@ -223,7 +246,44 @@ public final class CapsuleLog {
 
     /** 打开日志时置顶的「怎么读」提示，避免骑完面对一堆字段不知道该看哪行。 */
     private static final String GUIDE =
-            "【诊断速查 v3.21】\n"
+            "【诊断速查 v3.23】\n"
+            + "★ 12-30 夜补丁（20:28 日志：室内「获取位置中」仍显示虚拟速度 15/16、无等待占位；只动 App，板端 v4.9 不动）：\n"
+            + "· 原因①：高德室内未定位时也会发 10001 TYPE=2（CUR_ROAD_NAME=\"\"、CUR_SPEED=0、CAR_DIRECTION=旧方位），旧版当成真数据 1 秒就 WAIT 结束 →\n"
+            + "  现在 TYPE=2 必须路名非空才算真漫游（TYPE 0/1 导航/模拟导航照旧直接算真），否则继续等待占位：\n"
+            + "  'WAIT 继续: 10001 TYPE=2 但 road=\"\" speed=0 dir=27 (高德还在获取位置/未进入漫游，不算真数据)'（30s 节流）；\n"
+            + "· 原因②：手机 GPS 旧点/低精度点（室内常见上次骑行的缓存 speed=15 dir=169，1Hz 覆盖高德给的 speed=0）→\n"
+            + "  现在 GPS 点必须 age<=10s 且 精度<=100m，等待期间一律不用：'GPS 忽略 why=old|inaccurate|waiting|no-value age=..s acc=..m speed=.. dir=.. wait=1'；\n"
+            + "  可用点记 'GPS 更新 age=..s acc=..m speed=.. dir=..'（节流）；WAIT 结束事件会带 road= speed= 便于确认；\n"
+            + "★ 12-30 v3.23（依据 19:10 + 19:24 两份 v3.22 实骑日志；只动 App，板端 v4.9 不动）：\n"
+            + "· 读秒加减抖动=大跳变尖峰：同色新值 >=旧值+10(或<=3 秒突然变大)不立即采纳，先作候补观察 4 秒：\n"
+            + "  'CD ROUND-PEND light=.. 54→90 (候补4000ms，先不跳)'=发起候补，期间仍按旧秒数递减；\n"
+            + "  'CD ROUND(确认)'=候补连续一致满 4s 正式切换；'CD ROUND-REJECT ... 候补仅Nms'=被别的帧打断作废；\n"
+            + "  'CD ROUND(到期采纳)'=旧秒数先走完且无人反驳→采纳候补值继续递减；左转小字同理(CD NEXT ROUND-*)；\n"
+            + "  LSTAT 新增 pendStart/pendOk/pendRej(=候补发起/确认/作废次数) 与 yellow/waitEnd；\n"
+            + "· 绿→红横杠：板子支持黄灯(light=3 黄数字+黄块)，但高德广播只有红/绿(status 0/1，实骑 117 帧未见黄灯值)。绿灯归零时 App 推演 3 秒黄灯：\n"
+            + "  'CD GREEN→YELLOW(推断3s，高德无黄灯帧)' → 板子黄 3/2/1；黄灯推演期间的 CLEAR 被忽略：'60073 CLEAR IGNORED (yellow-infer) countdown=N'；\n"
+            + "  黄灯走完仍无红灯帧：若车速<=5km/h(停车等灯) → 发 light=1(红)+countdown=-1，板端显示【红色色块 + 红色 --】(=红灯、秒数还没到)：\n"
+            + "  'CD YELLOW EXPIRE -> 红--(停车等灯，高德红灯秒数未到)'；起步(speed>5)自动退回灰 --：'CD RED-WAIT 起步 -> --(speed=N)'；\n"
+            + "  （v3.22 日志实证空窗可达 22~96 秒；红-- 期间空列表 CLEAR 被忽略：'60073 CLEAR IGNORED (red-wait)'；LSTAT 新增 redWait=次数）\n"
+            + "  骑行中(speed>5)黄灯走完仍无数据 → 'CD YELLOW EXPIRE -> --'；\n"
+            + "· 启动假速度/方位：旧版快照会把上次 speed/dir/路名/灯原样补发。v3.23 快照只续高德时刻，\n"
+            + "  未收到真正的 10001(导航/或带路名的巡航) 前板子显示占位：车速/方位 '--'、灯 '--'、底部路名行 '等待进入漫游状态'；\n"
+            + "  'WAIT 结束: 10001 TYPE=N road=.. speed=.. → 恢复正常显示'（或 '60073 有效灯帧'）=首次真实数据到达；\n"
+            + "  BCAST STAT 的 STATE 尾部 'wait=1'=仍在等待占位，'pend=1'=直行候补观察中；\n"
+            + "· 左转：高德给左转组(dir=1)就照实显示右侧小字，不做任何隐藏/镜像判断（19:24 日志：同色恒差 +1/+2/+3 真实存在，差0 也有）；\n"
+            + "  另修 nextlight 归一化：导航编码(dir 含4)按 1红/4绿，巡航按 0红/1绿（旧版左转绿会误判黄）；\n"
+            + "★ 12-30 变灯横杠/读秒抖动(16→17→16) 诊断增强，以后再遇到直接把这页日志发给我即可：\n"
+            + "· 清灯前后：'60073 CLEAR PRE n=[...]'=清灯前最后8帧；'60073 CLEAR ... before=[...] sincePrevFrame=Ns'；\n"
+            + "  '60073 POST +Xs'=清灯后15s内逐帧；'60073 POST FIRST-VALID +Xs'=新相位首条有效帧；\n"
+            + "  '60073 POST NONE Ns'=清灯后N秒仍无有效灯帧(板子一直 --)；\n"
+            + "· 丢帧：'60073 DROP why=zero|non-straight|empty-heartbeat|no-straight(left-only)' + 原始帧；\n"
+            + "· 跳变：'60073 NOTE why=color 1→2 / up 16→17 / tail' 记灯色跳变/秒数回跳/尾帧原始帧；\n"
+            + "· 裁决(BridgeState)：'CD BLOCK stale/color ...'=滞后或颜色噪声帧被挡；'CD COLOR/ROUND/DOWN/ON/EXPIRE'=换相/新一轮/下调/点亮/到期；\n"
+            + "  'TR light=.. cd=.. nx=../..'=触发跳变后8秒逐秒实际显示值(直接看有无 16→17→16)；\n"
+            + "· 每分钟统计：BCAST STAT 末尾 'FSTAT'(有效/各类丢帧/清灯) 'LSTAT'(裁决次数/基准) 'KEYS'(各 KEY_TYPE 帧数)；\n"
+            + "· 修复：单调保护不再依赖灯色(异色但秒数差±4内判噪声、保旧相位)；左转组缺席只隐藏5s不清基准；\n"
+            + "  clearLights=true 但 lightsData 非空时按数据用；刚见直行组8s内仅左转帧不顶替主灯；\n"
+            + "  日志超1MB轮转保留尾部400KB；界面查看/分享保留最后 60000 字(导出为全文)。\n"
             + "★ 12-29 新增：R01 到目的地剩余距离/预计用时 + R02 连接页第三步自检。\n"
             + "· 帧尾新增 rdist=米 rtime=秒 eta=ETA原文(GB2312 hex,备用不显示) amap=距最近高德广播秒数(-1=从未)\n"
             + "· 板端 v4.5 连接页三步：①WiFi ②App 心跳 ③高德广播(amap<=30s)；旧App无 amap 字段则第③步自动放行\n"

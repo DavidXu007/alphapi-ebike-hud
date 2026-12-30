@@ -9,6 +9,16 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
 /**
  * 数据源 A：高德标准广播 AUTONAVI_STANDARD_BROADCAST_SEND。
  *
@@ -53,6 +63,8 @@ public class AmapReceiver extends BroadcastReceiver {
     private static volatile long lastLightLogAt = 0;
     /** 10001 全量 extras 落盘节流。 */
     private static volatile long lastNaviLogAt = 0;
+    /** v3.23：等待态下收到「假 10001」（室内未定位）的忽略日志节流。 */
+    private static volatile long lastWaitSkipLogAt = 0;
 
     // 广播通道诊断快照。骑行日志里即使一条 60073 都没有，心跳也能据此写出
     // 「10001 在发 / 60073 never」，把「车机版没发灯」和「App 没收到广播」分开。
@@ -68,6 +80,37 @@ public class AmapReceiver extends BroadcastReceiver {
     public static volatile int  lastCountdown = -1;
     public static volatile String last60073Raw = "";
 
+    // ================= v3.22（12-30）：变灯横杠 / 读秒抖动 诊断增强 =================
+    // 目标：以后用户发来一份日志，只看关键标签就能判断是「高德没发」还是「App 处理错」：
+    //   60073 CLEAR PRE ...        清灯前最后 8 帧原始数据（回看上一相位末尾）
+    //   60073 CLEAR ...            清灯发生（带清灯前状态、距上一帧多久）
+    //   60073 POST +Xs ...         清灯后 15 秒内逐帧原始数据（看新相位来没来、来了什么）
+    //   60073 POST FIRST-VALID     清灯后第一条有效帧 + 隔了多久
+    //   60073 POST NONE Ns         清灯后 N 秒仍无有效帧（板子一直 --）
+    //   60073 DROP why=...         被丢弃的帧及原因（zero/non-straight/empty-heartbeat/no-straight）
+    //   60073 NOTE why=...         灯色跳变 / 秒数回跳 / 尾帧（cd<=1）的原始帧
+    //   60073 CLEAR-SIGNAL IGNORED clearLights=true 但 lightsData 非空 → 按数据用
+    //   CD ...（BridgeState）       基准裁决事件：BLOCK/COLOR/ROUND/DOWN/ON/EXPIRE/TR
+    //   BCAST STAT 末尾 LSTAT/FSTAT/KEYS 每分钟统计（旧帧拦了几次、丢帧原因、KEY_TYPE 分布）
+    private static final int RING_N = 8;
+    private static final long POST_BURST_MS = 15000;   // 清灯后逐帧记录窗口
+    private static final long STRAIGHT_STICKY_MS = 8000; // 见过直行组后，仅左转帧在这段时间内不顶替主灯
+    private static final ArrayDeque<String> RING = new ArrayDeque<>();
+    private static long postClearAt = 0;
+    private static long postClearFirstValidAt = 0;
+    private static long postClearBurstUntil = 0;
+    private static int postClearNextMark = 5;
+    private static String lastDropSig = "";
+    private static long lastDropLogAt = 0;
+    private static int prevValidLight = -1;
+    private static int prevValidCd = -1;
+    private static long lastStraightGroupAt = 0;
+    // 每分钟统计（diagnostic 读取并清零）
+    private static int nValid, nDropZero, nDropNonStraight, nDropEmpty, nDropOther;
+    private static int nClear, nClearIgnored, nClearData;
+    private static final Map<Integer, int[]> KEY_COUNTS = new HashMap<>();
+    private static final SimpleDateFormat HMS = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
+
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || !ACTION.equals(intent.getAction())) return;
@@ -75,6 +118,7 @@ public class AmapReceiver extends BroadcastReceiver {
         if (b == null) return;
         int keyType = getInt(b, "KEY_TYPE", 0);
         if (keyType == 0) return;
+        countKey(keyType);   // v3.22：统计所有 KEY_TYPE 分布，确认有没有被忽略的灯数据通道
         lastBroadcastAt = System.currentTimeMillis();
         // v3.20（R02）：连接页第③步「高德已出数据」以此为准（amap 字段 = 距今秒数）
         BridgeState.noteAmapBroadcast();
@@ -120,6 +164,24 @@ public class AmapReceiver extends BroadcastReceiver {
                 if (rtime < 0) rtime = -1;
             }
 
+            // v3.23：高德刚起、室内还在「获取位置中」时也会发 10001 TYPE=2，但
+            // CUR_ROAD_NAME=""、CUR_SPEED=0、CAR_DIRECTION 是旧方位 → 这不是真漫游
+            // （20:28 日志：装完重启后 1 秒就被这种帧 WAIT 结束，板子立刻露出虚拟速度）。
+            // 判据：TYPE 0/1（导航/模拟导航）直接算真；TYPE 2（巡航）必须带非空路名
+            // （实骑 log_1910/log_1924 共 22 帧 10001 ALL 路名恒非空，连"无名道路"也有；停车等灯也有）。
+            String roadTrim = road == null ? "" : road.trim();
+            boolean realNavi = (type == 0 || type == 1);
+            boolean realCruise = (type == 2) && roadTrim.length() > 0;
+            if (realNavi || realCruise) {
+                BridgeState.endWaiting("10001 TYPE=" + type + " road=" + roadTrim + " speed=" + speed);
+            } else if (type == 2 && BridgeState.isWaiting()) {
+                long nowW = System.currentTimeMillis();
+                if (nowW - lastWaitSkipLogAt > 30000) {
+                    lastWaitSkipLogAt = nowW;
+                    CapsuleLog.note(context, "WAIT 继续: 10001 TYPE=2 但 road=\"\" speed=" + speed
+                            + " dir=" + dir + " (高德还在获取位置/未进入漫游，不算真数据)");
+                }
+            }
             BridgeState.update(context, "broadcast",
                     "speed", speed >= 0 ? String.valueOf(speed) : "-1",
                     "dir", dir >= 0 ? String.valueOf(dir) : "-1",
@@ -154,10 +216,13 @@ public class AmapReceiver extends BroadcastReceiver {
             }
 
         } else if (keyType == 60073) {
+            long now = System.currentTimeMillis();
             int light = 0, countdown = -1, next = -1, nextlight = 0;
             boolean validFrame = false;   // 本帧是否真带【有效直行读秒】
+            boolean leftOnly = false;     // v3.22：仅左转组且近期见过直行组 → 主灯不动，只更新左转小字
             String dirsSeen = "";         // 自证：改包版 lightsData 里实际出现的 dir 值
             int straightDir = 2;          // 默认巡航编码 2=直行；含 4 则切导航编码 4=直行
+            String dropReason = "";       // v3.22：validFrame=false 时的原因
 
             // v3.12：改包版车机（amap-cruise-wrapper）在「离开支持路段 / wrapper 为空」时
             // 发 lightsData=[] + lightsCount=0 + clearLights / EXTRA_CLEAR_LIGHTS=true。
@@ -167,35 +232,93 @@ public class AmapReceiver extends BroadcastReceiver {
                     || getBool(b, "EXTRA_CLEAR_LIGHTS");
             int lightsCount = getInt(b, "lightsCount", -1);
             String lightsRaw = getStr(b, "lightsData", "");
-            boolean emptyArray = "[]".equals(lightsRaw.trim());
+            String lightsTrim = lightsRaw == null ? "" : lightsRaw.trim();
+            boolean emptyArray = "[]".equals(lightsTrim);
+            boolean hasData = !lightsTrim.isEmpty() && !emptyArray;
             if (clearSignal || lightsCount == 0 || emptyArray) {
-                last60073At = System.currentTimeMillis();
-                last60073Raw = dumpExtras(b);
-                // v3.16：改包版会在【长倒计时尚未结束】时偶发一条瞬时空列表 CLEAR
-                // （12-04 10:20:53 实证：灯还有 133 秒就清了，用户停车时 wrapper 丢路口）。
-                // 真离开支持路段的 CLEAR 都发生在灯快归零时（7/13/5 秒帧之后）。
-                // 所以：灯还剩很多秒的 CLEAR 判为误报，忽略、让灯按墙钟走完；
-                // 灯快结束（<= 15 秒）或无灯的 CLEAR 照常立即清。
-                int remain = BridgeState.currentCountdown();
-                if (remain > CLEAR_GUARD_SEC) {
-                    CapsuleLog.note(context, "60073 CLEAR IGNORED countdown=" + remain
-                            + " (>=" + CLEAR_GUARD_SEC + "s, transient empty-list glitch)"
-                            + " clearLights=" + clearSignal + " lightsCount=" + lightsCount);
-                    Log.i(TAG, "BROADCAST 60073 CLEAR ignored, countdown still " + remain + "s");
+                if (hasData) {
+                    // v3.22：clearLights=true 但 lightsData 非空 → 数据优先（疑似 wrapper 标志粘滞）。
+                    // 以前这种帧被当 CLEAR 直接清灯，板上会长时间 "--" 而其实数据是有的。
+                    nClearData++;
+                    CapsuleLog.note(context, "60073 CLEAR-SIGNAL IGNORED (lightsData non-empty)"
+                            + " clearLights=" + clearSignal + " lightsCount=" + lightsCount
+                            + " data=" + trimRaw(lightsTrim, 160));
+                } else {
+                    long prevFrameAt = last60073At;
+                    last60073At = now;
+                    last60073Raw = dumpExtras(b);
+                    // v3.16：改包版会在【长倒计时尚未结束】时偶发一条瞬时空列表 CLEAR
+                    // （12-04 10:20:53 实证：灯还有 133 秒就清了，用户停车时 wrapper 丢路口）。
+                    // 真离开支持路段的 CLEAR 都发生在灯快归零时（7/13/5 秒帧之后）。
+                    // 所以：灯还剩很多秒的 CLEAR 判为误报，忽略、让灯按墙钟走完；
+                    // 灯快结束（<= 15 秒）或无灯的 CLEAR 照常立即清。
+                    // v3.23：绿灯归零后 App 正在推演 3 秒黄灯（高德绿灭即发 CLEAR，几秒后才来红），
+                    // 这期间清灯会把黄灯 3→2→1 打断成 "--"，直接忽略，让黄灯走完。
+                    if (BridgeState.isYellowInferring()) {
+                        nClearIgnored++;
+                        CapsuleLog.note(context, "60073 CLEAR IGNORED (yellow-infer) countdown="
+                                + BridgeState.currentCountdown() + " clearLights=" + clearSignal
+                                + " lightsCount=" + lightsCount
+                                + " sincePrevFrame=" + ((prevFrameAt == 0) ? "never"
+                                        : ((now - prevFrameAt) / 1000) + "s")
+                                + " | state[" + BridgeState.snapshot() + "]");
+                        Log.i(TAG, "BROADCAST 60073 CLEAR ignored (yellow inferring)");
+                        return;
+                    }
+                    // v3.23：正在「红--」占位（停车等红灯、高德红灯秒数还没来）时，wrapper 仍会
+                    // 隔几十秒补发空列表 CLEAR（19:13:08.610 实证）；此时不能清灯，否则刚挂上的
+                    // 红色 "--" 又被打回灰色 "--"。起步后 tickLightLocked 会自动退回灰 "--"。
+                    if (BridgeState.isRedWaiting()) {
+                        nClearIgnored++;
+                        CapsuleLog.note(context, "60073 CLEAR IGNORED (red-wait) countdown="
+                                + BridgeState.currentCountdown() + " clearLights=" + clearSignal
+                                + " lightsCount=" + lightsCount
+                                + " sincePrevFrame=" + ((prevFrameAt == 0) ? "never"
+                                        : ((now - prevFrameAt) / 1000) + "s")
+                                + " | state[" + BridgeState.snapshot() + "]");
+                        Log.i(TAG, "BROADCAST 60073 CLEAR ignored (red-wait)");
+                        return;
+                    }
+                    int remain = BridgeState.currentCountdown();
+                    if (remain > CLEAR_GUARD_SEC) {
+                        nClearIgnored++;
+                        CapsuleLog.note(context, "60073 CLEAR IGNORED countdown=" + remain
+                                + " (>=" + CLEAR_GUARD_SEC + "s, transient empty-list glitch)"
+                                + " clearLights=" + clearSignal + " lightsCount=" + lightsCount
+                                + " sincePrevFrame=" + ((prevFrameAt == 0) ? "never"
+                                        : ((now - prevFrameAt) / 1000) + "s")
+                                + " | state[" + BridgeState.snapshot() + "]");
+                        Log.i(TAG, "BROADCAST 60073 CLEAR ignored, countdown still " + remain + "s");
+                        return;
+                    }
+                    nClear++;
+                    String pre = ringDump("60073 CLEAR PRE");
+                    if (!pre.isEmpty()) CapsuleLog.note(context, pre);
+                    String before = BridgeState.snapshot();
+                    BridgeState.clearLight(context, "broadcast-clear");
+                    CapsuleLog.note(context, "60073 CLEAR clearLights=" + clearSignal
+                            + " lightsCount=" + lightsCount + " lightsData=" + trimRaw(lightsTrim, 120)
+                            + " before=[" + before + "]"
+                            + " sincePrevFrame=" + ((prevFrameAt == 0) ? "never"
+                                    : ((now - prevFrameAt) / 1000) + "s")
+                            + " | raw=" + trimRaw(last60073Raw, 260));
+                    Log.i(TAG, "BROADCAST 60073 CLEAR (wrapper empty list), lightsData=" + lightsTrim);
+                    // v3.22：布防「清灯后观察窗口」——看新相位有没有来、来了什么、隔了多久
+                    postClearAt = now;
+                    postClearFirstValidAt = 0;
+                    postClearNextMark = 5;
+                    postClearBurstUntil = now + POST_BURST_MS;
+                    prevValidLight = -1;
+                    prevValidCd = -1;
+                    lastDropSig = "";
                     return;
                 }
-                BridgeState.clearLight(context, "broadcast-clear");
-                CapsuleLog.note(context, "60073 CLEAR clearLights=" + clearSignal
-                        + " lightsCount=" + lightsCount + " lightsData=" + lightsRaw
-                        + " | raw=" + (last60073Raw.length() > 300
-                                ? last60073Raw.substring(0, 300) : last60073Raw));
-                Log.i(TAG, "BROADCAST 60073 CLEAR (wrapper empty list), lightsData=" + lightsRaw);
-                return;
             }
 
             String lights = lightsRaw;
+            boolean isArray = !lightsTrim.isEmpty() && !emptyArray;
 
-            if (!lights.isEmpty()) {
+            if (isArray) {
                 // 巡航/漫游多灯：lightsData 是【同一个路口的多个方向】，不是多个路口。
                 // 高德会同时给「直行」和「左转」两组倒计时，旧实现固定取 arr[0]
                 // 当主灯，经常取到左转那组（无有效倒计时），主灯就显示 "--"。
@@ -218,50 +341,64 @@ public class AmapReceiver extends BroadcastReceiver {
                     dirsSeen = dirs.toString();
                     straightDir = hasDir4 ? 4 : 2;
 
-                    JSONObject pick = null;
-                    // 1) 优先：直行那一组
+                    JSONObject straightObj = null;
+                    JSONObject leftObj = null;
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject o = arr.optJSONObject(i);
-                        if (o != null && optInt(o, "dir", -1) == straightDir) { pick = o; break; }
+                        if (o == null) continue;
+                        int d = optInt(o, "dir", -1);
+                        if (straightObj == null && d == straightDir) straightObj = o;
+                        if (leftObj == null && d == 1) leftObj = o;
                     }
-                    // 2) 老格式没有 dir 字段、或没标直行：取第一个有有效倒计时的
-                    if (pick == null) {
+
+                    JSONObject pick = straightObj;
+                    if (pick != null) {
+                        lastStraightGroupAt = now;
+                    } else if (leftObj != null
+                            && (now - lastStraightGroupAt) <= STRAIGHT_STICKY_MS) {
+                        // v3.22：8 秒内刚见过直行组，这一帧只剩左转组(dir=1) →
+                        // 不用左转秒数顶替直行主灯（历史 6 次 dirs=[1,] 被当直行显示，
+                        // 与 [1,2] 帧交替时主灯就在两套秒数之间跳）。主灯不动，只更新左转小字。
+                        leftOnly = true;
+                        dropReason = "no-straight(left-only)";
+                    } else {
+                        // 2) 老格式没有 dir 字段、或长期只有左转组：取第一个有有效倒计时的
                         for (int i = 0; i < arr.length(); i++) {
                             JSONObject o = arr.optJSONObject(i);
                             if (o != null && optInt(o, "countdown", -1) > 0) { pick = o; break; }
                         }
+                        // 3) 仍无：取第 0 个（保持旧行为兜底，至少不崩）
+                        if (pick == null && arr.length() > 0) pick = arr.optJSONObject(0);
                     }
-                    // 3) 仍无：取第 0 个（保持旧行为兜底，至少不崩）
-                    if (pick == null && arr.length() > 0) pick = arr.optJSONObject(0);
 
+                    // v3.23：灯态编码跟随 dir 编码（hasDir4=导航编码 1红/4绿；巡航 0红/1绿）。
+                    // 旧代码固定按巡航(false)归一化，导航编码里 status=4(绿) 会被判成黄灯。
+                    boolean isNavi = hasDir4;
                     if (pick != null) {
-                        light = normLight(optInt(pick, "status", -1), false);
+                        light = normLight(optInt(pick, "status", -1), isNavi);
                         countdown = optInt(pick, "countdown", -1);
-
-                        // v3.14（12-03 二轮需求）：左转那组不再丢弃，放到屏幕右侧。
-                        // 12-03 真实骑行日志实证 lightsData 的两组是【同一路口的左转/直行】：
-                        //   dir=1 左转, dir=2 直行（两套编码下 1 都是左转）
-                        //   例：直行57 / 左转100、直行33 / 左转35 —— 秒数各自独立。
-                        // 这不是「当前灯/下一灯」，而是同一路口两个方向的灯。
-                        // 用 next/nextlight 承载左转（语义从「下一灯」改为「左转灯」），
-                        // 板端据此在右侧画一行小字 + 红绿文字色。
-                        JSONObject left = null;
-                        for (int i = 0; i < arr.length(); i++) {
-                            JSONObject o = arr.optJSONObject(i);
-                            if (o != null && optInt(o, "dir", -1) == 1) { left = o; break; }
-                        }
-                        if (left != null) {
-                            int leftCd = optInt(left, "countdown", -1);
-                            if (leftCd > 0) {
-                                next = leftCd;
-                                nextlight = normLight(optInt(left, "status", -1), false);
-                            }
-                        }
-                        if (next < 0) { next = -1; nextlight = 0; }
                         validFrame = (countdown > 0);
+                        if (!validFrame) dropReason = (countdown == 0) ? "zero" : "cd<0";
+                    } else if (!leftOnly) {
+                        dropReason = (arr.length() == 0) ? "empty-array" : "no-pick";
                     }
+
+                    // v3.14（12-03 二轮需求）：左转那组放到屏幕右侧小字，独立递减。
+                    // 12-03 真实骑行日志实证两组是【同一路口左转/直行】：dir=1 左转, dir=2 直行。
+                    // v3.23：高德给左转组就照实显示，【不做任何隐藏/镜像判断】——19:24 日志实证
+                    // 高德确实会给两个不一样的数字（同色恒差 +1/+2/+3，如红 60/58、34/31、绿 42/41），
+                    // 也见过差 0 的（如 25/25）；无法断定它是数据重复还是真有同秒数的左转灯。
+                    if (leftObj != null) {
+                        int leftCd = optInt(leftObj, "countdown", -1);
+                        if (leftCd > 0) {
+                            next = leftCd;
+                            nextlight = normLight(optInt(leftObj, "status", -1), isNavi);
+                        }
+                    }
+                    if (next < 0) { next = -1; nextlight = 0; }
                 } catch (Exception e) {
                     Log.w(TAG, "lightsData parse fail: " + e);
+                    dropReason = "parse-fail";
                 }
 
             } else {
@@ -286,6 +423,7 @@ public class AmapReceiver extends BroadcastReceiver {
                 if (!straight) {
                     light = 0;
                     countdown = -1;
+                    dropReason = "non-straight";
                 } else {
                     // 主灯取 redLightCountDownSeconds（用户所说的「下一个灯的秒数」），
                     // 绿灯且该值为空时才退到 greenLightLastSecond。
@@ -295,10 +433,11 @@ public class AmapReceiver extends BroadcastReceiver {
                     next = -1;
                     nextlight = 0;
                     validFrame = (countdown > 0);
+                    if (!validFrame) dropReason = (countdown == 0) ? "zero" : "empty-heartbeat";
                 }
             }
 
-            last60073At = System.currentTimeMillis();
+            last60073At = now;
             if (validFrame) {
                 // 快照只记录【有效帧】，避免被下面那种空心跳冲成 0/-1 后
                 // 让 BCAST STAT 出现「light=0 cd=0」的误导读数。
@@ -307,11 +446,82 @@ public class AmapReceiver extends BroadcastReceiver {
             }
             String raw = dumpExtras(b);
             last60073Raw = raw.length() > 400 ? raw.substring(0, 400) : raw;
+            String frameSrc = lightsTrim.isEmpty() ? raw : lightsTrim;
+            String compactRaw = trimRaw(frameSrc, 200);
+
+            // 每分钟统计（diagnostic 里 FSTAT 读出并清零）
+            if (validFrame) nValid++;
+            else if ("zero".equals(dropReason)) nDropZero++;
+            else if ("non-straight".equals(dropReason)) nDropNonStraight++;
+            else if ("empty-heartbeat".equals(dropReason)) nDropEmpty++;
+            else nDropOther++;
+
+            // v3.22：最近 8 帧环形缓冲（含被丢弃的帧），CLEAR 时整段回放
+            ringAdd(tsHms() + " " + (validFrame ? "V" : "x") + (leftOnly ? "(left-only)" : "")
+                    + " L" + light + " cd" + countdown + " nx" + next + "/" + nextlight
+                    + (validFrame ? "" : " why=" + dropReason)
+                    + " raw=" + trimRaw(frameSrc, 96));
+
+            boolean logged = false;
+            // ---- 清灯后观察窗口：新相位来没来、来了什么、隔了多久 ----
+            long sinceClear = (postClearAt > 0) ? (now - postClearAt) : -1;
+            boolean postFirst = false;
+            if (sinceClear >= 0 && sinceClear <= 180000) {
+                if (validFrame && postClearFirstValidAt == 0) {
+                    postFirst = true;
+                    postClearFirstValidAt = now;
+                    CapsuleLog.note(context, "60073 POST FIRST-VALID +" + secStr(sinceClear)
+                            + " light=" + light + " cd=" + countdown
+                            + " nx=" + next + "/" + nextlight + " raw=" + compactRaw);
+                    logged = true;
+                } else if (!validFrame && now <= postClearBurstUntil) {
+                    CapsuleLog.note(context, "60073 POST DROP +" + secStr(sinceClear)
+                            + " why=" + dropReason + " light=" + light + " cd=" + countdown
+                            + " raw=" + compactRaw);
+                    lastDropSig = dropReason + "|" + (lightsTrim.isEmpty() ? "single" : lightsTrim);
+                    lastDropLogAt = now;
+                    logged = true;
+                }
+            }
+
+            // ---- 被丢弃的帧：原因签名变化或 30s 一次，避免空心跳刷屏 ----
+            if (!validFrame) {
+                String sig = dropReason + "|" + (lightsTrim.isEmpty() ? "single" : lightsTrim);
+                if (!sig.equals(lastDropSig) || now - lastDropLogAt > 30000) {
+                    lastDropSig = sig;
+                    lastDropLogAt = now;
+                    CapsuleLog.note(context, "60073 DROP why=" + dropReason
+                            + " light=" + light + " cd=" + countdown
+                            + " dirs=[" + dirsSeen + "] straightDir=" + straightDir
+                            + " " + (lightsTrim.isEmpty() ? "single raw=" + trimRaw(raw, 200)
+                                    : "data=" + trimRaw(lightsTrim, 200)));
+                    logged = true;
+                }
+            }
+
+            // ---- 有效帧里的关键变化：灯色跳变 / 秒数回跳 / 尾帧，逐条记原始数据 ----
+            if (validFrame) {
+                String why = "";
+                if (prevValidLight >= 0 && light != prevValidLight) {
+                    why = "color " + prevValidLight + "→" + light;
+                } else if (prevValidCd >= 0 && countdown > prevValidCd + 1) {
+                    why = "up " + prevValidCd + "→" + countdown;
+                } else if (countdown <= 1) {
+                    why = "tail";
+                }
+                prevValidLight = light;
+                prevValidCd = countdown;
+                if (!why.isEmpty() && !postFirst) {
+                    CapsuleLog.note(context, "60073 NOTE why=" + why + " " + compactRaw
+                            + " | picked light=" + light + " cd=" + countdown
+                            + " nx=" + next + "/" + nextlight
+                            + " dirs=[" + dirsSeen + "] straightDir=" + straightDir);
+                    if (!why.startsWith("tail")) BridgeState.traceStart();
+                }
+            }
 
             // 每次 60073 都记一条「全量 extras」（每分钟最多一条），无论走多灯还是
-            // 单灯分支。12-02 17:45 骑行日志里 15 条 60073 有 12 条是空心跳，
-            // 这条记录用来确认当前路口的 dir / status / 秒数 / 是否 valid，不再靠推理。
-            long now = System.currentTimeMillis();
+            // 单灯分支：作为没有 NOTE/CLEAR/POST 事件时的常规采样。
             if (now - lastLightLogAt > 60000) {
                 lastLightLogAt = now;
                 CapsuleLog.note(context, "60073 ALL " + last60073Raw
@@ -324,11 +534,13 @@ public class AmapReceiver extends BroadcastReceiver {
             // 官方车机版每 ~30 秒发一条「空心跳」60073：
             //   trafficLightStatus=-1 dir=0 redLightCountDownSeconds=0 greenLightLastSecond=0
             // 它不表示灯结束，只是保活。12-02 17:45 骑行日志里这类帧共 12 条。
-            // 若照常提交 countdown=-1，BridgeState.rebaseLightLocked() 会把
-            // 有效读秒的递减基准清掉 → 导航态读秒闪一下就变 "--"。
-            // 因此只有【直行 + 正倒计时】的帧才写状态中心；其余只留诊断，
-            // 当前灯继续按墙钟递减、归零后自动清。
+            // 若照常提交 countdown=-1，BridgeState 会把有效读秒的递减基准清掉
+            // → 导航态读秒闪一下就变 "--"。
+            // 因此只有【直行 + 正倒计时】的帧才写主灯；仅左转帧只更新左转小字；
+            // 其余只留诊断，当前灯继续按墙钟递减、归零后自动清。
             if (validFrame) {
+                // v3.23：还没收到 10001 就先来了有效灯帧 → 同样是真实高德数据，结束等待占位
+                if (BridgeState.isWaiting()) BridgeState.endWaiting("60073 有效灯帧");
                 BridgeState.update(context, "broadcast",
                         "light", String.valueOf(light),
                         "countdown", String.valueOf(countdown),
@@ -336,9 +548,14 @@ public class AmapReceiver extends BroadcastReceiver {
                         "nextlight", String.valueOf(nextlight));
                 Log.i(TAG, "BROADCAST 60073 light=" + light + " cd=" + countdown
                         + " next=" + next + " nlight=" + nextlight
-                        + " raw=" + (lights.isEmpty() ? "single" : lights));
+                        + " raw=" + (lightsTrim.isEmpty() ? "single" : lightsTrim));
+            } else if (leftOnly) {
+                BridgeState.update(context, "broadcast",
+                        "next", String.valueOf(next),
+                        "nextlight", String.valueOf(nextlight));
+                Log.i(TAG, "BROADCAST 60073 left-only: main kept, next=" + next + "/" + nextlight);
             } else {
-                Log.i(TAG, "BROADCAST 60073 IGNORED (empty heartbeat / non-straight), "
+                Log.i(TAG, "BROADCAST 60073 IGNORED (" + dropReason + "), "
                         + "light kept, raw=" + last60073Raw);
             }
 
@@ -409,6 +626,17 @@ public class AmapReceiver extends BroadcastReceiver {
             verdict = " | VERDICT 漫游态官方车机版不广播红绿灯读秒(能力边界,非App故障)"
                     + "；要读秒请起导航态或改装版车机";
         }
+        // v3.22：每分钟统计 —— 丢帧原因 / 清除次数 / 基准裁决次数 / KEY_TYPE 分布
+        String post = "";
+        if (postClearAt > 0) {
+            long sc = (now - postClearAt) / 1000;
+            if (sc <= 180) {
+                post = " | POST sinceClear=" + sc + "s firstValid="
+                        + (postClearFirstValidAt > 0 ? "yes" : "no");
+            } else {
+                postClearAt = 0;
+            }
+        }
         return "BCAST STAT 10001=" + a + " 60073=" + l
                 + " TYPE=" + lastType + " mode=" + lastMode
                 + " speed=" + lastSpeed + " dir=" + lastDir
@@ -416,7 +644,108 @@ public class AmapReceiver extends BroadcastReceiver {
                 + " light=" + lastLight + " cd=" + lastCountdown
                 + " | STATE " + BridgeState.snapshot()
                 + (last60073At == 0 ? "" : " last60073=[" + last60073Raw + "]")
+                + " | FSTAT " + frameStatAndReset()
+                + " | LSTAT " + BridgeState.lightStatAndReset()
+                + " | KEYS " + keyStatAndReset()
+                + post
                 + verdict;
+    }
+
+    // ================= v3.22 诊断辅助 =================
+    private static void countKey(int k) {
+        synchronized (KEY_COUNTS) {
+            int[] a = KEY_COUNTS.get(k);
+            if (a == null) { a = new int[1]; KEY_COUNTS.put(k, a); }
+            a[0]++;
+        }
+    }
+
+    /** 每分钟各类广播 KEY_TYPE 计数（含被忽略的），读后清零。 */
+    private static String keyStatAndReset() {
+        StringBuilder sb = new StringBuilder();
+        synchronized (KEY_COUNTS) {
+            List<Integer> ks = new ArrayList<>(KEY_COUNTS.keySet());
+            Collections.sort(ks);
+            for (int k : ks) {
+                int[] a = KEY_COUNTS.get(k);
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(k).append('=').append(a[0]);
+                a[0] = 0;
+            }
+        }
+        return sb.length() == 0 ? "-" : sb.toString();
+    }
+
+    private static String frameStatAndReset() {
+        String s = "valid=" + nValid + " zero=" + nDropZero + " nonStraight=" + nDropNonStraight
+                + " emptyHr=" + nDropEmpty + " other=" + nDropOther
+                + " clear=" + nClear + " clrIgn=" + nClearIgnored + " clrData=" + nClearData
+                + " ring=" + ringSize();
+        nValid = 0; nDropZero = 0; nDropNonStraight = 0; nDropEmpty = 0; nDropOther = 0;
+        nClear = 0; nClearIgnored = 0; nClearData = 0;
+        return s;
+    }
+
+    private static void ringAdd(String s) {
+        synchronized (RING) {
+            RING.addLast(s);
+            while (RING.size() > RING_N) RING.removeFirst();
+        }
+    }
+
+    private static int ringSize() {
+        synchronized (RING) { return RING.size(); }
+    }
+
+    private static String ringDump(String prefix) {
+        StringBuilder sb = new StringBuilder(prefix);
+        synchronized (RING) {
+            if (RING.isEmpty()) return "";
+            sb.append(" n=").append(RING.size()).append(" [");
+            boolean first = true;
+            for (String s : RING) {
+                if (!first) sb.append(" || ");
+                sb.append(s);
+                first = false;
+            }
+            sb.append(']');
+        }
+        return sb.toString();
+    }
+
+    private static String tsHms() {
+        synchronized (HMS) { return HMS.format(new Date()); }
+    }
+
+    /** 毫秒 → 秒文本，保留 1 位小数：12345 → 12.3s */
+    private static String secStr(long ms) {
+        return (ms / 1000) + "." + ((ms % 1000) / 100) + "s";
+    }
+
+    private static String trimRaw(String s, int n) {
+        if (s == null) return "";
+        s = s.replace('\n', ' ').trim();
+        return s.length() <= n ? s : s.substring(0, n) + "…";
+    }
+
+    /**
+     * v3.22：清灯后「仍无有效帧」的定时播报（BridgeService 心跳每秒调用一次）。
+     * 5s / 15s / 30s / 60s 各记一行，直接量化板子挂 -- 的时长。
+     */
+    public static void postClearTick(Context c) {
+        long now = System.currentTimeMillis();
+        if (postClearAt <= 0) return;
+        if (now - postClearAt > 180000) { postClearAt = 0; return; }
+        if (postClearFirstValidAt > 0) return;
+        long sec = (now - postClearAt) / 1000;
+        if (sec >= postClearNextMark) {
+            CapsuleLog.note(c, "60073 POST NONE " + postClearNextMark
+                    + "s (清灯后 " + postClearNextMark + "s 内仍无有效灯帧，板子保持 --)");
+            if (postClearNextMark == 5) postClearNextMark = 15;
+            else if (postClearNextMark == 15) postClearNextMark = 30;
+            else if (postClearNextMark == 30) postClearNextMark = 60;
+            else postClearNextMark = 1000;
+        }
     }
 
     /** 把 60073 的 extras 全量摊平成一行，供落盘诊断（巡航态字段未知）。 */

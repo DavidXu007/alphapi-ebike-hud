@@ -49,6 +49,7 @@ public class BridgeService extends Service {
     private static final long HEARTBEAT_MS = 1000;
     private static final long STALE_MS = 20000;
     private static final long QUERY_MS = 30000;   // 查询/重注册节流，避免高频广播被系统反制
+    private long lastGpsNoteAt = 0;               // v3.23：GPS 接受/忽略日志节流
     private long lastQueryAt = 0;
     private long lastPollAt = 0;      // 通知主动扫描节流（骑行抓 capsule 字段用）
     private long lastStatAt = 0;      // 车机版广播通道快照落盘节流
@@ -75,16 +76,17 @@ public class BridgeService extends Service {
         startHeartbeat();
         Log.i(TAG, "BridgeService started (wakelock=" + (wakeLock != null && wakeLock.isHeld())
                 + " overlay=" + (overlayView != null) + " heartbeat=on)");
-        // v3.19：服务重建（进程被杀 vivo 清理 / 自动化重新拉起）时，先从快照恢复
-        // 上次状态并立刻补发一帧，避免板子在 GPS/高德数据回来前长时间显示横杠。
+        // v3.19 → v3.23：服务重建时从快照只续高德时刻（连接页第③步不卡），
+        // 旧 speed/dir/roadh/light 一律不恢复；未收到高德 10001 前板子显示
+        // 「等待进入漫游状态」占位，收到后自动恢复正常显示。
         String restored = BridgeState.restoreSnapshot(this);
         if (restored != null) {
             BridgeState.resend(this);
             CapsuleLog.note(this, "服务启动 pid=" + android.os.Process.myPid()
-                    + "；状态已从快照恢复并补发一帧 (" + restored + ")");
+                    + "；快照仅续高德时刻并补发一帧，旧速度/方向/路名/灯不恢复 (" + restored + ")");
         } else {
             CapsuleLog.note(this, "服务启动 pid=" + android.os.Process.myPid()
-                    + "；无有效快照，从空态开始；采集文件=" + CapsuleLog.path(this));
+                    + "；无有效快照，从等待态开始；采集文件=" + CapsuleLog.path(this));
         }
     }
 
@@ -113,6 +115,28 @@ public class BridgeService extends Service {
                     if (loc.hasBearing()) {
                         int bear = Math.round(loc.getBearing()) % 360;
                         if (bear >= 0) dir = String.valueOf(bear);
+                    }
+                    // v3.23：室内旧点/低精度点/等待期间一律不用（20:28 日志里的 15km/h 虚拟速度）
+                    long nowMs = System.currentTimeMillis();
+                    long age = nowMs - loc.getTime();
+                    boolean hasAcc = loc.hasAccuracy();
+                    float acc = hasAcc ? loc.getAccuracy() : 0f;
+                    boolean waiting = BridgeState.isWaiting();
+                    String reject = BridgeState.gpsRejectReason(nowMs, loc.getTime(), hasAcc, acc, waiting);
+                    boolean haveVal = !"-1".equals(speed) || !"-1".equals(dir);
+                    if (reject != null || !haveVal) {
+                        if (nowMs - lastGpsNoteAt > 30000) {
+                            lastGpsNoteAt = nowMs;
+                            CapsuleLog.note(BridgeService.this, "GPS 忽略 why=" + (reject != null ? reject : "no-value")
+                                    + " age=" + (age / 1000) + "s acc=" + (hasAcc ? String.valueOf((int) acc) : "?")
+                                    + "m speed=" + speed + " dir=" + dir + " wait=" + (waiting ? 1 : 0));
+                        }
+                        return;
+                    }
+                    if (nowMs - lastGpsNoteAt > 15000) {
+                        lastGpsNoteAt = nowMs;
+                        CapsuleLog.note(BridgeService.this, "GPS 更新 age=" + (age / 1000) + "s acc="
+                                + (hasAcc ? String.valueOf((int) acc) : "?") + "m speed=" + speed + " dir=" + dir);
                     }
                     BridgeState.update(BridgeService.this, "gps", "speed", speed, "dir", dir);
                 }
@@ -200,6 +224,11 @@ public class BridgeService extends Service {
                 if (pollNow - lastStatAt > 60000) {
                     lastStatAt = pollNow;
                     CapsuleLog.note(BridgeService.this, AmapReceiver.diagnostic());
+                }
+                // v3.22：清灯后 5/15/30/60 秒仍无有效灯帧时播报一次（量化板子挂 -- 的时长）
+                try {
+                    AmapReceiver.postClearTick(BridgeService.this);
+                } catch (Exception ignored) {
                 }
                 try {
                     long now = System.currentTimeMillis();

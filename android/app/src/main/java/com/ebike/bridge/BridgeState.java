@@ -54,11 +54,95 @@ public class BridgeState {
     /** v3.14：左转灯倒计时基准（与直行各自独立，两组秒数常不同）。 */
     private static long nextBaseAt = 0;
     private static int  nextBaseCd = -1;
-    /** v3.18：上次 rebase 时的灯色，用于识别换相/换灯（避免把重复帧误判为回跳）。 */
+    /** v3.18/v3.22：当前基准对应的灯色（相位）；-1 表示无活动相位。 */
     private static int lastRebaseLight = -1;
     private static int lastRebaseNextLight = -1;
     /** 实际发出帧的低频落盘节流（骑完能直接看板子到底收到了什么）。 */
     private static long lastFrameLogAt = 0;
+
+    /**
+     * v3.22（12-30 读秒 16→17→16→15 抖动 + 变灯横杠）：
+     * 原单调保护只在「灯色相同」时生效，status 噪声/选组切换导致灯色翻转时
+     * 下一帧滞后的大秒数被无条件接受 → 回跳。现在保护不再依赖灯色：
+     *   同色：只认「明显变小(<=cur-3)」或「新一轮(cur<=3&&new>=10 或 new>=cur+10)」；
+     *         其余（尤其变大）一律保持墙钟递减、并恢复旧灯色。
+     *   异色：秒数与墙钟差 >=+5 或 <=-3 才认作真换相；差在 ±4 内判为颜色噪声，保旧相位。
+     * 左转小字另有「隐藏宽限」：帧里没有左转组时只隐藏，基准保留 5 秒，
+     * 避免下一帧左转回来时被当作新相位无条件接受（同样会回跳）。
+     */
+    private static final int LIGHT_STEP_UP_TOL = 5;      // 异色且秒数差在此范围内 → 颜色噪声
+    private static final long NEXT_HIDE_GRACE_MS = 5000; // 左转组缺席时保留基准的宽限
+    private static boolean nextHidden = false;
+    private static long nextHiddenAt = 0;
+    /** 最近一次「板子显示 --」的时刻（清灯/到期），用于算重新点亮慢了多久。 */
+    private static long lastLightOffAt = 0;
+
+    /** v3.22：诊断事件缓冲（由 update/resend 落盘），以及自动 TRACE 窗口。 */
+    private static final StringBuilder evBuf = new StringBuilder();
+    private static long traceUntil = 0;
+    private static String lastTrace = "";
+    private static final long TRACE_MS = 8000;
+    /** v3.22：每分钟统计（由 AmapReceiver.diagnostic 读出并清零）。 */
+    private static int stAccNew, stAccDown, stAccRound, stAccPhase, stBlkStale, stBlkColor, stExpire, stOnAfterOff;
+    /** 快照/诊断展示用：最近一次 rebase 决策的短描述。 */
+    private static volatile String lastDecision = "-";
+
+    /**
+     * v3.23（12-30 晚 实骑日志）：读秒仍会"加一下又减回去"——日志实证 19:07:26
+     * 53→90（CD ROUND 立即采纳），4 秒后 87→52（CD DOWN），是另一盏灯/旧帧短暂
+     * 闪进来造成的尖峰。v3.22 只要「同色且新值>=旧值+10」就立即当新一轮，太急。
+     * 现在大跳变先作「候补」观察 ROUND_CONFIRM_MS：期间继续按旧基准递减；
+     * 候补连续一致（帧秒数与候补推算差<=2）满 4 秒才正式切换（CD ROUND(确认)）；
+     * 期间被别的秒数打断就作废（CD ROUND-REJECT），显示不再被拉上去再掉回来。
+     */
+    private static final long ROUND_CONFIRM_MS = 4000;
+    private static final int ROUND_MATCH_TOL = 2;
+    private static boolean roundPend = false;
+    private static int roundPendCd = -1;
+    private static int roundPendLight = -1;
+    private static long roundPendAt = 0;
+    private static int roundPendHits = 0;
+    /** 左转小字独立候补（与直行同规则，共用同一统计）。 */
+    private static boolean nxPend = false;
+    private static int nxPendCd = -1;
+    private static int nxPendLight = -1;
+    private static long nxPendAt = 0;
+    private static int nxPendHits = 0;
+    /** v3.23 统计：候补发起/确认/作废、绿灯→黄灯推断次数。 */
+    private static int stPendStart, stPendOk, stPendRej, stYellow;
+    /** v3.22 日志里 CD BLOCK stale 在持续 +2 时会每帧刷屏，限到 5 秒/或 delta 变化才记。 */
+    private static long lastBlkLogAt = 0;
+    private static int lastBlkDelta = 999;
+
+    /**
+     * v3.23：绿灯归零后高德没有黄灯数据（wrapper 只发 0红/1绿，绿灭后 CLEAR，
+     * 过几秒才来红），期间板子只能显示 "--"。板端 hud.py 本来就有黄灯态
+     * （light=3 画黄色数字+黄色块），所以这里在绿灯墙钟归零时推演黄灯 3 秒
+     * （board 显示黄 3→2→1），黄灯走完仍无数据再回到 "--"。
+     */
+    private static final int GREEN_YELLOW_SEC = 3;
+
+    /**
+     * v3.23（12-30 19:24 实骑 v3.22 日志）：绿灯归零→黄灯推演 3 秒走完后，高德常常
+     * 几十秒都不给红灯帧（实证 19:12:39 CLEAR 后 84s 才来红 58/60；19:16:28 后 96s
+     * 才来下一灯绿 15）。若此时车停着（speed<=5km/h），基本就是在路口等红灯：
+     * 发 light=1(红)+countdown=-1 → 板端画红色色块 + 红色 "--"（红灯、秒数未到），
+     * 比灰色 "--" 有信息量；一旦起步（speed>5）就退回灰色 "--"，避免过路口后
+     * 还一直挂着红灯。骑行中（speed>5）仍保持旧行为：走完黄灯直接灰 "--"。
+     */
+    private static final int RED_WAIT_SPEED_KMH = 5;
+    /** v3.23 统计：停车等红灯时进入「红--」占位的次数。 */
+    private static int stRedWait;
+
+    /**
+     * v3.23：等待高德进入漫游/导航状态。收到第一帧 10001（TYPE 0/1/2）之前，
+     * 发出去的帧统一清成「等待进入漫游状态」（speed/dir=-1，roadh=该文字，
+     * 灯全清），板子显示 `-- km/h`、`--` 方位、`--` 灯 + 底部提示文字；
+     * 不再把快照里的旧速度/方向/路名/灯当成真实数据展示。
+     */
+    private static final String WAIT_TEXT = "等待进入漫游状态";
+    private static boolean waiting = true;
+    private static int stWaitEnd;
 
     /** v3.20（R02）：最近一次收到【任意非 0 KEY_TYPE 高德广播】的时刻（墙钟 ms）。 */
     private static long amapAt = 0;
@@ -97,6 +181,25 @@ public class BridgeState {
         nextBaseAt = 0;
         lastRebaseLight = -1;
         lastRebaseNextLight = -1;
+        nextHidden = false;
+        nextHiddenAt = 0;
+        lastLightOffAt = 0;
+        traceUntil = 0;
+        lastTrace = "";
+        evBuf.setLength(0);
+        roundPend = false;
+        roundPendCd = -1;
+        roundPendLight = -1;
+        roundPendAt = 0;
+        roundPendHits = 0;
+        nxPend = false;
+        nxPendCd = -1;
+        nxPendLight = -1;
+        nxPendAt = 0;
+        nxPendHits = 0;
+        lastBlkLogAt = 0;
+        lastBlkDelta = 999;
+        waiting = true;
     }
 
     /**
@@ -125,36 +228,29 @@ public class BridgeState {
             e.putInt("nextBaseCd", nextBaseCd);
             e.putInt("lastRebaseLight", lastRebaseLight);
             e.putInt("lastRebaseNextLight", lastRebaseNextLight);
+            e.putBoolean("nextHidden", nextHidden);
+            e.putLong("nextHiddenAt", nextHiddenAt);
             e.putLong("savedAt", now);
             e.apply();
         } catch (Exception ignore) {}
     }
 
     /**
-     * v3.19：服务重建时恢复快照。返回恢复到的状态摘要（供日志显示），无有效快照返回 null。
-     * 超时（>10 分钟）不恢复——陈旧的旧速度/旧读秒比横杠更误导人。
+     * v3.19 → v3.23：服务重建时的快照恢复。
+     * v3.19 原本把上次的 speed/dir/roadh/light 一并恢复并补发，结果用户「刚启动 App、
+     * 高德还没进漫游」时板子显示的是上次/陌生的速度、方位和路名（12-30 19:03 日志实证：
+     * 快照补发了 speed=0 dir=180 road=西三环南路辅路，直到 19:03:35 第一帧 10001 才被覆盖）。
+     * v3.23 起只续 amapAt（连接页第③步不因重启卡 15 秒），显示字段一律不恢复，
+     * 统一进入「等待进入漫游状态」，收到实时 10001 后自然显示真数据。
      */
     static synchronized String restoreSnapshot(Context c) {
         try {
             SharedPreferences sp = c.getSharedPreferences(SNAP_PREFS, Context.MODE_PRIVATE);
             long savedAt = sp.getLong("savedAt", 0);
             if (savedAt <= 0 || System.currentTimeMillis() - savedAt > SNAP_MAX_AGE) return null;
-            for (String k : KEYS) {
-                if ("amap".equals(k)) continue;
-                String v = sp.getString(k, null);
-                if (v != null) values.put(k, v);
-            }
             amapAt = sp.getLong("amapAt", 0);
-            lightBaseAt = sp.getLong("lightBaseAt", 0);
-            lightBaseCd = sp.getInt("lightBaseCd", -1);
-            nextBaseAt = sp.getLong("nextBaseAt", 0);
-            nextBaseCd = sp.getInt("nextBaseCd", -1);
-            lastRebaseLight = sp.getInt("lastRebaseLight", -1);
-            lastRebaseNextLight = sp.getInt("lastRebaseNextLight", -1);
             lastRxAt = savedAt;
-            // 归一化被保存的倒计时：按墙钟把基准折算到当前时刻，避免恢复出旧数字。
-            tickLightLocked();
-            return snapshot();
+            return "amap时刻已续(旧speed/dir/road/light不恢复)";
         } catch (Exception e) {
             return null;
         }
@@ -182,6 +278,7 @@ public class BridgeState {
         }
         Sender.send(c.getApplicationContext(), msg);
         logFrame(c, msg, source);
+        flushEvents(c);
     }
 
     /**
@@ -224,6 +321,8 @@ public class BridgeState {
     public static void clearLight(Context c, String source) {
         String msg;
         synchronized (BridgeState.class) {
+            String was = "light=" + values.get("light") + " cd=" + values.get("countdown")
+                    + " next=" + values.get("next");
             values.put("light", "0");
             values.put("countdown", "-1");
             values.put("next", "-1");
@@ -234,12 +333,21 @@ public class BridgeState {
             nextBaseAt = 0;
             lastRebaseLight = -1;
             lastRebaseNextLight = -1;
+            nextHidden = false;
+            nextHiddenAt = 0;
+            roundPend = false;
+            roundPendCd = -1;
+            nxPend = false;
+            nxPendCd = -1;
+            lastLightOffAt = System.currentTimeMillis();
             lastRxAt = System.currentTimeMillis();
             lastSource = source;
+            ev("CD CLEAR (" + source + ") was[" + was + "] -> --");
             msg = buildMsgLocked();   // tickLightLocked 见 lightBaseCd<0 会直接跳过
         }
         Sender.send(c.getApplicationContext(), msg);
         logFrame(c, msg, source);
+        flushEvents(c);
     }
 
     /** @deprecated 用 {@link #clearGuidance(Context, String)}；保留别名避免外部调用点漏改。 */
@@ -260,6 +368,7 @@ public class BridgeState {
         }
         Sender.send(c.getApplicationContext(), msg);
         logFrame(c, msg, "resend");
+        flushEvents(c);
     }
 
     private static String buildMsgLocked() {
@@ -271,6 +380,9 @@ public class BridgeState {
             if ("amap".equals(k)) {
                 // v3.20：按墙钟实时算（从不再读 values），心跳/重发每帧都是新鲜值
                 v = String.valueOf(amapAgeSecLocked());
+            } else if (waiting) {
+                // v3.23：未收到高德 10001 前统一发「等待进入漫游状态」占位
+                v = waitingValue(k);
             } else {
                 v = values.containsKey(k) ? values.get(k) : "";
             }
@@ -288,49 +400,263 @@ public class BridgeState {
     }
 
     /**
-     * 按墙钟逐秒递减【直行灯 + 左转灯】读秒，两者各自独立基准。
-     * 归零后各自清灯，避免 60073 停发时板子永远卡在旧数字上。
-     * v3.14：next 恢复为【左转灯】秒数（同一路口的另一方向，非下一路口），
-     * 与直行分别递减、分别归零——实测两组秒数常不同（直行57/左转100）。
+     * v3.23：等待态下发给板子的字段（板端 v4.9 无需改动即可显示）：
+     *   speed=-1 → 板子车速 "--"；dir=-1 → 方位 "--"；light=0/countdown=-1 → 灯 "--"；
+     *   roadh="等待进入漫游状态" → 板子底部道路名一行显示这 8 个汉字（16px×8=128 宽，
+     *   在 160 宽内）作为等待提示。
      */
-    private static void tickLightLocked() {
-        long now = System.currentTimeMillis();
-        // 直行灯
-        if (lightBaseCd >= 0 && lightBaseAt > 0) {
-            int cur = lightBaseCd - (int) ((now - lightBaseAt) / 1000);
-            if (cur <= 0) {
-                values.put("light", "0");
-                values.put("countdown", "-1");
-                lightBaseCd = -1;
-            } else {
-                values.put("countdown", String.valueOf(cur));
-            }
-        }
-        // 左转灯（独立基准；单灯帧无左转数据时 nextBaseCd=-1，直接跳过）
-        if (nextBaseCd >= 0 && nextBaseAt > 0) {
-            int cur = nextBaseCd - (int) ((now - nextBaseAt) / 1000);
-            if (cur <= 0) {
-                values.put("next", "-1");
-                values.put("nextlight", "0");
-                nextBaseCd = -1;
-            } else {
-                values.put("next", String.valueOf(cur));
-            }
+    private static String waitingValue(String k) {
+        if ("speed".equals(k)) return "-1";
+        if ("dir".equals(k)) return "-1";
+        if ("roadh".equals(k)) return WAIT_TEXT;
+        if ("mode".equals(k)) return "0";
+        if ("icon".equals(k)) return "-1";
+        if ("turn".equals(k)) return "";
+        if ("seg".equals(k)) return "";
+        if ("nextroadh".equals(k)) return "";
+        if ("limit".equals(k)) return "-1";
+        if ("light".equals(k)) return "0";
+        if ("countdown".equals(k)) return "-1";
+        if ("next".equals(k)) return "-1";
+        if ("nextlight".equals(k)) return "0";
+        if ("rdist".equals(k)) return "-1";
+        if ("rtime".equals(k)) return "-1";
+        if ("eta".equals(k)) return "";
+        return "";
+    }
+
+    /** v3.23：高德 10001（导航/漫游）到达 → 结束等待，恢复正常显示。 */
+    public static synchronized void endWaiting(String why) {
+        if (!waiting) return;
+        waiting = false;
+        stWaitEnd++;
+        ev("WAIT 结束: " + why + " → 恢复正常显示");
+    }
+
+    /** v3.23：板子此刻处于「等待进入漫游状态」占位。 */
+    public static synchronized boolean isWaiting() {
+        return waiting;
+    }
+
+    // ===== v3.23（12-30 20:28 日志）：手机 GPS 旧点过滤 =====
+    // 现象：装上后重启，室内「高德还在获取位置」，板子却显示 16→15 的虚拟速度 + 方位后卡住。
+    // 根因①：高德 10001 TYPE=2 空路名帧结束了等待（AmapReceiver 已收紧）；
+    // 根因②：手机 GPS 在室内会给出上次骑行的缓存点(getLastKnownLocation)/飘点（speed≈15km/h、方位 169），
+    //        1Hz 回调不断覆盖高德给的 speed=0/dir=27。→ 旧点(>10s)、低精度(>100m)、等待态一律不用。
+    public static final long GPS_MAX_AGE_MS = 10000;
+    public static final float GPS_MAX_ACC_M = 100f;
+
+    /** 纯函数（便于 JVM 测试）：返回 null=该 GPS 点可用；否则返回丢弃原因 old/inaccurate/waiting。 */
+    public static String gpsRejectReason(long nowMs, long fixTimeMs, boolean hasAcc, float accM,
+                                         boolean waitingNow) {
+        long age = nowMs - fixTimeMs;
+        if (age < 0 || age > GPS_MAX_AGE_MS) return "old";
+        if (hasAcc && accM > GPS_MAX_ACC_M) return "inaccurate";
+        if (waitingNow) return "waiting";
+        return null;
+    }
+
+    /** v3.23：正处在绿灯归零后的黄灯推断 3 秒内（此期间 CLEAR 不清灯）。 */
+    public static synchronized boolean isYellowInferring() {
+        tickLightLocked();
+        return lastRebaseLight == 3 && lightBaseCd > 0 && lightBaseAt > 0;
+    }
+
+    /** v3.23：正处在「红灯--」占位（停车等灯、红灯秒数未到；此期间 CLEAR 不清灯）。 */
+    public static synchronized boolean isRedWaiting() {
+        tickLightLocked();
+        return lastRebaseLight == 1 && lightBaseCd < 0 && "1".equals(values.get("light"));
+    }
+
+    /** v3.23：车速<=5km/h 视为停车等灯（speed 未知/-1 一律按不在停车处理）。 */
+    private static boolean stoppedLocked() {
+        try {
+            int sp = Integer.parseInt(values.get("speed"));
+            return sp >= 0 && sp <= RED_WAIT_SPEED_KMH;
+        } catch (Exception e) {
+            return false;
         }
     }
 
     /**
-     * v3.18（12-07）：读秒回跳修复。
-     *
-     * 现象：骑行中 1 秒内出现 17→16→17 的抖动。
-     * 根因：改包版高德的 60073 是事件式广播、同一个路口会重复/滞后发多帧，每帧带的是
-     *       【绝对倒计时】。旧实现每次广播都无条件把基准 rebase 成该绝对值，于是
-     *       "墙钟刚从 17 递减到 16、又来一帧滞后的 17" 就把数字拉回 17 → 肉眼回跳。
-     *
-     * 修复：单调保护 —— 当前灯还在走、且广播值与墙钟推算值接近（-2~+2s）时，
-     *       判为重复/滞后帧，忽略本次 rebase，让墙钟继续递减，并把 values 恢复成墙钟值。
-     *       只有「新灯（无基准）/ 换相（灯色变）/ 明显不同的新读数」才接受 rebase。
-     *       这样读秒只减不增，彻底杜绝回跳，同时不误伤真实的换灯/换路口。
+     * 按墙钟逐秒递减【直行灯 + 左转灯】读秒，两者各自独立基准。
+     * 归零后各自清灯，避免 60073 停发时板子永远卡在旧数字上。
+     * v3.14：next 恢复为【左转灯】秒数（同一路口的另一方向，非下一路口），
+     * 与直行分别递减、分别归零——实测两组秒数常不同（直行57/左转100）。
+     * v3.22：左转「隐藏宽限」：帧里没有左转组时仅隐藏 5 秒，基准不立刻清；
+     *        到期清基准时同时复位相位灯色，方便下一轮当新相位接受。
+     */
+    private static void tickLightLocked() {
+        long now = System.currentTimeMillis();
+        // v3.23：红-- 占位只在停车等灯时成立；一旦起步就退回灰 --（可能已过路口）
+        if (lastRebaseLight == 1 && lightBaseCd < 0 && lightBaseAt == 0
+                && "1".equals(values.get("light"))) {
+            if (!stoppedLocked()) {
+                values.put("light", "0");
+                values.put("countdown", "-1");
+                lastRebaseLight = -1;
+                lastDecision = "redwait-end";
+                ev("CD RED-WAIT 起步 -> --(speed=" + values.get("speed") + ")");
+            }
+        }
+        // 直行灯
+        if (lightBaseCd >= 0 && lightBaseAt > 0) {
+            int cur = lightBaseCd - (int) ((now - lightBaseAt) / 1000);
+            if (cur <= 0) {
+                int pendRem = -1;
+                if (roundPend && roundPendLight == lastRebaseLight) {
+                    pendRem = roundPendCd - (int) ((now - roundPendAt) / 1000);
+                }
+                if (pendRem > 0) {
+                    // v3.23：候补观察期内旧基准先到期、期间又没有反驳帧 → 到期采纳候补值。
+                    // 否则「加了不回落」的新相位（19:08:16 9→74、19:09:16 14→114 实证：
+                    // 之后同组秒数一直连续递减）会被当成尖峰丢掉，板子长时间 --。
+                    lastRebaseLight = roundPendLight;
+                    lightBaseCd = pendRem;
+                    lightBaseAt = now;
+                    values.put("light", String.valueOf(lastRebaseLight));
+                    values.put("countdown", String.valueOf(pendRem));
+                    lastLightOffAt = 0;
+                    stAccRound++;
+                    stPendOk++;
+                    ev("CD ROUND(到期采纳) light=" + lastRebaseLight + " rem=" + pendRem
+                            + " 候补" + ((now - roundPendAt) / 1000) + "s");
+                    startTrace(now);
+                    lastDecision = "round-expire rem" + pendRem;
+                } else if (lastRebaseLight == 2) {
+                    // v3.23：绿灯走到 0 → 高德不给黄灯帧（绿灭后 CLEAR，几秒后才来红），
+                    // 板子 v4.9 本身支持 light=3 黄灯显示，这里推演 3 秒黄灯 3→2→1。
+                    values.put("light", "3");
+                    values.put("countdown", String.valueOf(GREEN_YELLOW_SEC));
+                    lightBaseCd = GREEN_YELLOW_SEC;
+                    lightBaseAt = now;
+                    lastRebaseLight = 3;
+                    lastLightOffAt = 0;
+                    stYellow++;
+                    ev("CD GREEN→YELLOW(推断" + GREEN_YELLOW_SEC + "s，高德无黄灯帧)");
+                } else if (lastRebaseLight == 3 && stoppedLocked()) {
+                    // v3.23：黄灯走完仍无红灯帧，且车停着（多半在路口等红灯）→
+                    // 发 light=1(红)+countdown=-1：板端画红色色块 + 红色 "--"（红灯、秒数未到）。
+                    values.put("light", "1");
+                    values.put("countdown", "-1");
+                    lightBaseCd = -1;
+                    lightBaseAt = 0;
+                    lastRebaseLight = 1;
+                    lastLightOffAt = now;
+                    stRedWait++;
+                    lastDecision = "redwait";
+                    ev("CD YELLOW EXPIRE -> 红--(停车等灯，高德红灯秒数未到)");
+                } else {
+                    boolean wasYellow = (lastRebaseLight == 3);
+                    values.put("light", "0");
+                    values.put("countdown", "-1");
+                    lightBaseCd = -1;
+                    lightBaseAt = 0;
+                    lastRebaseLight = -1;
+                    lastLightOffAt = now;
+                    stExpire++;
+                    ev(wasYellow ? "CD YELLOW EXPIRE -> --" : "CD EXPIRE wall=0 -> --");
+                }
+                roundPend = false;
+                roundPendCd = -1;
+            } else {
+                values.put("countdown", String.valueOf(cur));
+            }
+        }
+        // 左转灯（独立基准）
+        if (nextHidden) {
+            if (nextHiddenAt <= 0 || now - nextHiddenAt > NEXT_HIDE_GRACE_MS) {
+                nextHidden = false;
+                nextHiddenAt = 0;
+                nextBaseCd = -1;
+                nextBaseAt = 0;
+                lastRebaseNextLight = -1;
+                nxPend = false;
+            }
+        } else if (nextBaseCd >= 0 && nextBaseAt > 0) {
+            int cur = nextBaseCd - (int) ((now - nextBaseAt) / 1000);
+            if (cur <= 0) {
+                int pendRem = -1;
+                if (nxPend && nxPendLight == lastRebaseNextLight) {
+                    pendRem = nxPendCd - (int) ((now - nxPendAt) / 1000);
+                }
+                if (pendRem > 0) {
+                    // v3.23：左转小字同样「到期采纳候补」（规则同直行）
+                    lastRebaseNextLight = nxPendLight;
+                    nextBaseCd = pendRem;
+                    nextBaseAt = now;
+                    values.put("next", String.valueOf(pendRem));
+                    values.put("nextlight", String.valueOf(lastRebaseNextLight));
+                    ev("CD NEXT ROUND(到期采纳) light=" + lastRebaseNextLight + " rem=" + pendRem);
+                } else {
+                    values.put("next", "-1");
+                    values.put("nextlight", "0");
+                    nextBaseCd = -1;
+                    nextBaseAt = 0;
+                    lastRebaseNextLight = -1;
+                }
+                nxPend = false;
+                nxPendCd = -1;
+            } else {
+                values.put("next", String.valueOf(cur));
+            }
+        }
+        traceTickLocked(now);
+    }
+
+    /** 追加一条诊断事件（下一次 update/resend 落盘）。 */
+    private static void ev(String s) {
+        if (evBuf.length() > 12000) evBuf.setLength(0);
+        evBuf.append(s).append('\n');
+    }
+
+    /** v3.22：把事件缓冲逐行写进采集日志（调用方不在 synchronized 内）。 */
+    private static void flushEvents(Context c) {
+        String s;
+        synchronized (BridgeState.class) {
+            if (evBuf.length() == 0) return;
+            s = evBuf.toString();
+            evBuf.setLength(0);
+        }
+        int start = 0;
+        while (start < s.length()) {
+            int nl = s.indexOf('\n', start);
+            if (nl < 0) nl = s.length();
+            if (nl > start) CapsuleLog.note(c, s.substring(start, nl));
+            start = nl + 1;
+        }
+    }
+
+    /** v3.22：进入 8 秒 TRACE 窗口，逐秒记录实际显示值，用来回看抖动序列。 */
+    private static void startTrace(long now) {
+        traceUntil = now + TRACE_MS;
+        lastTrace = "";
+    }
+
+    /** v3.22：供 AmapReceiver 在收到灯色跳变/回跳帧时触发 TRACE。 */
+    public static synchronized void traceStart() {
+        startTrace(System.currentTimeMillis());
+    }
+
+    private static void traceTickLocked(long now) {
+        if (traceUntil <= 0) return;
+        if (now > traceUntil) {
+            traceUntil = 0;
+            lastTrace = "";
+            return;
+        }
+        String t = "TR light=" + values.get("light") + " cd=" + values.get("countdown")
+                + " nx=" + values.get("next") + "/" + values.get("nextlight");
+        if (!t.equals(lastTrace)) {
+            lastTrace = t;
+            ev(t);
+        }
+    }
+
+    /**
+     * v3.22：直行灯读秒基准裁决（取代 v3.18 只在同色时生效的单调保护）。
+     * 返回：无。任何「拒绝」都会把 values 恢复成当前墙钟值 + 旧灯色，
+     * 保证板子收到的数字只会随时间递减（真换相/新一轮/下一路口除外）。
      */
     private static void rebaseLightLocked() {
         int newCd;
@@ -339,32 +665,147 @@ public class BridgeState {
         } catch (Exception e) {
             lightBaseCd = -1;
             lightBaseAt = 0;
+            lastRebaseLight = -1;
             return;
         }
         if (newCd < 0) {
             lightBaseCd = -1;
             lightBaseAt = 0;
+            lastRebaseLight = -1;
             return;
         }
         long now = System.currentTimeMillis();
         int newLight = -1;
         try { newLight = Integer.parseInt(values.get("light")); } catch (Exception ignore) {}
 
-        if (lightBaseCd >= 0 && lightBaseAt > 0 && newLight == lastRebaseLight) {
-            int cur = lightBaseCd - (int) ((now - lightBaseAt) / 1000);
-            int delta = newCd - cur;
-            // 换灯兜底：旧灯快归零、新读数明显更大 = 新路口同色红灯，放行 rebase
-            boolean newLightRound = (cur <= 3 && newCd >= 10);
-            // 同色且广播值没有【明显更小】(>= cur-2) → 重复/滞后帧，
-            // 忽略 rebase、保持墙钟递减。回跳(newCd>cur)全部落在这一支，被彻底挡掉。
-            if (cur > 0 && delta >= -2 && !newLightRound) {
+        // 1) 没有活动基准（首帧 / 刚被 CLEAR / 上轮已到期）→ 直接作为新相位
+        if (lightBaseCd < 0 || lightBaseAt <= 0) {
+            boolean wasOff = lastLightOffAt > 0;
+            long gap = wasOff ? (now - lastLightOffAt) / 1000 : -1;
+            lastRebaseLight = newLight;
+            lightBaseCd = newCd;
+            lightBaseAt = now;
+            lastLightOffAt = 0;
+            stAccNew++;
+            if (wasOff) {
+                stOnAfterOff++;
+                ev("CD ON light=" + newLight + " cd=" + newCd + " after_--=" + gap + "s");
+                startTrace(now);
+            }
+            lastDecision = "new l" + newLight + " cd" + newCd;
+            return;
+        }
+        int cur = lightBaseCd - (int) ((now - lightBaseAt) / 1000);
+        // 2) 墙钟已到期 → 视作无灯，本帧是新相位/新一轮
+        if (cur <= 0) {
+            int old = lastRebaseLight;
+            roundPend = false;
+            roundPendCd = -1;
+            lastRebaseLight = newLight;
+            lightBaseCd = newCd;
+            lightBaseAt = now;
+            stExpire++;
+            ev("CD PHASE(expired) old=" + old + " newlight=" + newLight + " cd=" + newCd);
+            startTrace(now);
+            lastDecision = "phase-expired " + old + "→" + newLight + " cd" + newCd;
+            return;
+        }
+        int delta = newCd - cur;
+        // 2.5) v3.23：大跳变候补观察（先不跳，4 秒稳定才正式切换）
+        if (roundPend) {
+            int expect = roundPendCd - (int) ((now - roundPendAt) / 1000);
+            if (newLight == roundPendLight && Math.abs(newCd - expect) <= ROUND_MATCH_TOL) {
+                roundPendHits++;
+                if (now - roundPendAt >= ROUND_CONFIRM_MS && roundPendHits >= 2) {
+                    int oldCur = cur;
+                    roundPend = false;
+                    lastRebaseLight = newLight;
+                    lightBaseCd = newCd;
+                    lightBaseAt = now;
+                    values.put("countdown", String.valueOf(newCd));
+                    values.put("light", String.valueOf(newLight));
+                    stAccRound++;
+                    stPendOk++;
+                    ev("CD ROUND(确认) light=" + newLight + " " + oldCur + "→" + newCd
+                            + " 候补" + ((now - roundPendAt) / 1000) + "s/" + roundPendHits + "帧");
+                    startTrace(now);
+                    lastDecision = "round-ok " + oldCur + "→" + newCd;
+                    return;
+                }
+                // 观察期内保持旧值继续按墙钟递减
                 values.put("countdown", String.valueOf(cur));
+                values.put("light", String.valueOf(lastRebaseLight));
+                lastDecision = "pend " + roundPendCd + " cur" + cur;
                 return;
             }
+            // 被别的秒数/颜色打断 → 候补作废，继续按旧基准处理本帧
+            ev("CD ROUND-REJECT light=" + newLight + " cand=" + roundPendCd + " frame=" + newCd
+                    + " 候补仅" + (now - roundPendAt) + "ms");
+            stPendRej++;
+            roundPend = false;
+            roundPendCd = -1;
+            startTrace(now);
         }
-        lastRebaseLight = newLight;
-        lightBaseCd = newCd;
-        lightBaseAt = now;
+        // 3) 同色：单调保护 + 大跳变先候补
+        if (newLight == lastRebaseLight) {
+            boolean newRound = (cur <= 3 && newCd >= 10) || newCd >= cur + 10;
+            if (newRound) {
+                roundPend = true;
+                roundPendCd = newCd;
+                roundPendLight = newLight;
+                roundPendAt = now;
+                roundPendHits = 1;
+                values.put("countdown", String.valueOf(cur));
+                values.put("light", String.valueOf(lastRebaseLight));
+                stPendStart++;
+                ev("CD ROUND-PEND light=" + newLight + " " + cur + "→" + newCd
+                        + " (候补" + ROUND_CONFIRM_MS + "ms，先不跳)");
+                startTrace(now);
+                lastDecision = "pend-start " + cur + "→" + newCd;
+                return;
+            }
+            if (delta >= -2) {
+                // 重复 / 滞后 / 回跳帧：保持墙钟递减，并恢复旧色
+                values.put("countdown", String.valueOf(cur));
+                values.put("light", String.valueOf(lastRebaseLight));
+                stBlkStale++;
+                lastDecision = "blk-stale f" + newCd + " cur" + cur;
+                if (delta >= 1 && (delta != lastBlkDelta || now - lastBlkLogAt > 5000)) {
+                    lastBlkDelta = delta;
+                    lastBlkLogAt = now;
+                    ev("CD BLOCK stale light=" + newLight + " frame_cd=" + newCd
+                            + " cur=" + cur + " (+" + delta + " blocked)");
+                    if (delta >= 2) startTrace(now);
+                }
+                return;
+            }
+            lastRebaseLight = newLight;
+            lightBaseCd = newCd;
+            lightBaseAt = now;
+            stAccDown++;
+            ev("CD DOWN light=" + newLight + " " + cur + "→" + newCd);
+            lastDecision = "down " + cur + "→" + newCd;
+            return;
+        }
+        // 4) 异色：秒数明显变化才认作真换相；差在 ±4 内判为颜色噪声/重复帧
+        if (delta >= LIGHT_STEP_UP_TOL || delta <= -3) {
+            int old = lastRebaseLight;
+            lastRebaseLight = newLight;
+            lightBaseCd = newCd;
+            lightBaseAt = now;
+            stAccPhase++;
+            ev("CD COLOR light " + old + "→" + newLight + " " + cur + "→" + newCd);
+            startTrace(now);
+            lastDecision = "color " + old + "→" + newLight + " " + cur + "→" + newCd;
+            return;
+        }
+        values.put("countdown", String.valueOf(cur));
+        values.put("light", String.valueOf(lastRebaseLight));
+        stBlkColor++;
+        lastDecision = "blk-color l" + newLight + " f" + newCd + " cur" + cur;
+        ev("CD BLOCK color light=" + newLight + " frame_cd=" + newCd
+                + " cur=" + cur + " old_light=" + lastRebaseLight);
+        startTrace(now);
     }
 
     /**
@@ -380,7 +821,12 @@ public class BridgeState {
         }
     }
 
-    /** v3.14：左转灯独立递减基准。v3.18：同样加回跳单调保护。 */
+    /**
+     * v3.14：左转灯独立递减基准。v3.18 加回跳保护；v3.22：
+     *   - 与直行同一套裁决规则（异色噪声保护等）；
+     *   - 本帧无左转组(next=-1)时只隐藏、基准保留 5 秒：下一帧左转回来仍按墙钟
+     *     继续递减比较，不会因为基准被清而把小字拉回更大的旧值。
+     */
     private static void rebaseNextLocked() {
         int newCd;
         try {
@@ -388,29 +834,148 @@ public class BridgeState {
         } catch (Exception e) {
             nextBaseCd = -1;
             nextBaseAt = 0;
-            return;
-        }
-        if (newCd < 0) {
-            nextBaseCd = -1;
-            nextBaseAt = 0;
+            lastRebaseNextLight = -1;
             return;
         }
         long now = System.currentTimeMillis();
+        if (newCd < 0) {
+            // 本帧没有左转组：先隐藏
+            values.put("next", "-1");
+            values.put("nextlight", "0");
+            nxPend = false;
+            nxPendCd = -1;
+            if (nextBaseCd >= 0 && nextBaseAt > 0) {
+                if (!nextHidden) {
+                    nextHidden = true;
+                    nextHiddenAt = now;
+                }
+            } else {
+                nextBaseCd = -1;
+                nextBaseAt = 0;
+                lastRebaseNextLight = -1;
+            }
+            return;
+        }
         int newLight = -1;
         try { newLight = Integer.parseInt(values.get("nextlight")); } catch (Exception ignore) {}
-
-        if (nextBaseCd >= 0 && nextBaseAt > 0 && newLight == lastRebaseNextLight) {
-            int cur = nextBaseCd - (int) ((now - nextBaseAt) / 1000);
-            int delta = newCd - cur;
-            boolean newLightRound = (cur <= 3 && newCd >= 10);
-            if (cur > 0 && delta >= -2 && !newLightRound) {
+        if (nextHidden) {
+            nextHidden = false;
+            if (nextHiddenAt <= 0 || now - nextHiddenAt > NEXT_HIDE_GRACE_MS) {
+                // 超过宽限：基准作废，按新相位接受
+                nextBaseCd = -1;
+                nextBaseAt = 0;
+                lastRebaseNextLight = -1;
+            }
+            nextHiddenAt = 0;
+        }
+        // 1) 无基准 → 接受
+        if (nextBaseCd < 0 || nextBaseAt <= 0) {
+            lastRebaseNextLight = newLight;
+            nextBaseCd = newCd;
+            nextBaseAt = now;
+            return;
+        }
+        int cur = nextBaseCd - (int) ((now - nextBaseAt) / 1000);
+        // 2) 到期 → 新相位
+        if (cur <= 0) {
+            lastRebaseNextLight = newLight;
+            nextBaseCd = newCd;
+            nextBaseAt = now;
+            nxPend = false;
+            return;
+        }
+        int delta = newCd - cur;
+        // 2.5) v3.23：左转小字同样「大跳变候补确认」，避免一闪而过的另一组秒数把小字拉上去
+        if (nxPend) {
+            int expect = nxPendCd - (int) ((now - nxPendAt) / 1000);
+            if (newLight == nxPendLight && Math.abs(newCd - expect) <= ROUND_MATCH_TOL) {
+                nxPendHits++;
+                if (now - nxPendAt >= ROUND_CONFIRM_MS && nxPendHits >= 2) {
+                    int oldCur = cur;
+                    nxPend = false;
+                    lastRebaseNextLight = newLight;
+                    nextBaseCd = newCd;
+                    nextBaseAt = now;
+                    values.put("next", String.valueOf(newCd));
+                    values.put("nextlight", String.valueOf(newLight));
+                    ev("CD NEXT ROUND(确认) light=" + newLight + " " + oldCur + "→" + newCd
+                            + " 候补" + ((now - nxPendAt) / 1000) + "s");
+                    return;
+                }
                 values.put("next", String.valueOf(cur));
+                values.put("nextlight", String.valueOf(lastRebaseNextLight));
                 return;
             }
+            ev("CD NEXT ROUND-REJECT light=" + newLight + " cand=" + nxPendCd + " frame=" + newCd
+                    + " 候补仅" + (now - nxPendAt) + "ms");
+            nxPend = false;
+            nxPendCd = -1;
         }
-        lastRebaseNextLight = newLight;
-        nextBaseCd = newCd;
-        nextBaseAt = now;
+        // 3) 同色
+        if (newLight == lastRebaseNextLight) {
+            boolean newRound = (cur <= 3 && newCd >= 10) || newCd >= cur + 10;
+            if (newRound) {
+                nxPend = true;
+                nxPendCd = newCd;
+                nxPendLight = newLight;
+                nxPendAt = now;
+                nxPendHits = 1;
+                values.put("next", String.valueOf(cur));
+                values.put("nextlight", String.valueOf(lastRebaseNextLight));
+                ev("CD NEXT ROUND-PEND light=" + newLight + " " + cur + "→" + newCd
+                        + " (候补" + ROUND_CONFIRM_MS + "ms)");
+                return;
+            }
+            if (delta >= -2) {
+                values.put("next", String.valueOf(cur));
+                values.put("nextlight", String.valueOf(lastRebaseNextLight));
+                return;
+            }
+            lastRebaseNextLight = newLight;
+            nextBaseCd = newCd;
+            nextBaseAt = now;
+            return;
+        }
+        // 4) 异色：明显变化才认
+        if (delta >= LIGHT_STEP_UP_TOL || delta <= -3) {
+            int old = lastRebaseNextLight;
+            lastRebaseNextLight = newLight;
+            nextBaseCd = newCd;
+            nextBaseAt = now;
+            if (delta >= LIGHT_STEP_UP_TOL) {
+                ev("CD NEXT COLOR " + old + "→" + newLight + " " + cur + "→" + newCd);
+            }
+            return;
+        }
+        values.put("next", String.valueOf(cur));
+        values.put("nextlight", String.valueOf(lastRebaseNextLight));
+    }
+
+    /**
+     * v3.22：灯读秒裁决统计（每分钟由 AmapReceiver.diagnostic 落盘并清零），
+     * 以及当前基准状态。用于分析「回跳/横杠」：blkStale/blkColor 有值说明
+     * 保护正在挡滞后帧；accColor/round 多说明真实换相/新路口频繁。
+     */
+    public static synchronized String lightStatAndReset() {
+        long now = System.currentTimeMillis();
+        String base = (lightBaseCd >= 0 && lightBaseAt > 0)
+                ? ("base=" + lightBaseCd + "@" + ((now - lightBaseAt) / 1000) + "s") : "base=-";
+        String nb;
+        if (nextHidden) nb = "nxHidden=" + ((now - nextHiddenAt) / 1000) + "s";
+        else if (nextBaseCd >= 0 && nextBaseAt > 0) nb = "nxBase=" + nextBaseCd + "@" + ((now - nextBaseAt) / 1000) + "s";
+        else nb = "nxBase=-";
+        String s = "accNew=" + stAccNew + " accOn=" + stOnAfterOff + " accDown=" + stAccDown
+                + " accRound=" + stAccRound + " accColor=" + stAccPhase
+                + " blkStale=" + stBlkStale + " blkColor=" + stBlkColor + " exp=" + stExpire
+                // v3.23：大跳变候补发起/确认/作废、绿→黄推断次数、等待态结束次数
+                + " pendStart=" + stPendStart + " pendOk=" + stPendOk + " pendRej=" + stPendRej
+                + " yellow=" + stYellow + " waitEnd=" + stWaitEnd
+                + " redWait=" + stRedWait
+                + " " + base + " " + nb + " last=[" + lastDecision + "]";
+        stAccNew = 0; stOnAfterOff = 0; stAccDown = 0; stAccRound = 0;
+        stAccPhase = 0; stBlkStale = 0; stBlkColor = 0; stExpire = 0;
+        stPendStart = 0; stPendOk = 0; stPendRej = 0; stYellow = 0; stWaitEnd = 0; stRedWait = 0;
+        return s;
     }
 
     /**
@@ -420,15 +985,26 @@ public class BridgeState {
      */
     public static synchronized String snapshot() {
         tickLightLocked();
-        return "light=" + values.get("light")
-                + " cd=" + values.get("countdown")
-                + " next=" + values.get("next")
-                + " mode=" + values.get("mode")
-                + " speed=" + values.get("speed")
+        // v3.23：等待态下实际发给板子的是占位值（见 waitingValue），这里也按实际发值报，避免误读
+        String light = waiting ? waitingValue("light") : values.get("light");
+        String cd = waiting ? waitingValue("countdown") : values.get("countdown");
+        String nx = waiting ? waitingValue("next") : values.get("next");
+        String mode = waiting ? waitingValue("mode") : values.get("mode");
+        String speed = waiting ? waitingValue("speed") : values.get("speed");
+        String rd = waiting ? waitingValue("rdist") : values.get("rdist");
+        String rt = waiting ? waitingValue("rtime") : values.get("rtime");
+        return "light=" + light
+                + " cd=" + cd
+                + " next=" + nx
+                + " mode=" + mode
+                + " speed=" + speed
                 // v3.20：R01 到目的地距离/用时 + R02 高德广播年龄
-                + " rd=" + values.get("rdist")
-                + " rt=" + values.get("rtime")
-                + " amap=" + amapAgeSecLocked();
+                + " rd=" + rd
+                + " rt=" + rt
+                + " amap=" + amapAgeSecLocked()
+                // v3.23：wait=1 板子当前显示「等待进入漫游状态」占位；pend=候补观察中
+                + " wait=" + (waiting ? 1 : 0)
+                + (roundPend ? " pend=1" : "");
     }
 
     /** 每分钟落盘一条真实发出的 UDP 帧，骑完不用猜板子收到了什么。 */
