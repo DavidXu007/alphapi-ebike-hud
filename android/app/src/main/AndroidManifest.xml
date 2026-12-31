@@ -71,6 +71,10 @@
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
+            <!-- v3.24：静态配置（含 canTakeScreenshot，用于周期截图抓高德屏幕上的灯） -->
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
         </service>
 
         <!-- 静态注册作为兜底（Android 8+ 隐式广播受限，主要靠上面的动态注册） -->

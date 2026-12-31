@@ -1,40 +1,19 @@
 #!/bin/bash
 # 手工构建 EbikeBridge APK（不依赖 Gradle）
-#
-# 依赖：
-#   - JDK 17（设置 JAVA_HOME）
-#   - Android SDK：platforms/android-34 与 build-tools/34.0.0（设置 ANDROID_HOME）
-#   - Python 3（用于往 APK 里追加 classes.dex，默认取 python3 / python）
-#
-# 用法：
-#   export JAVA_HOME=/path/to/jdk-17
-#   export ANDROID_HOME=/path/to/android-sdk
-#   # 可选：自定义编译工作区（需为纯英文、无空格路径）
-#   # export BUILD_DIR=/tmp/ebikebridge-build
-#   bash android/build.sh
-#
-# 产物：android/app/build/EbikeBridge.apk
+# 注意：中文/空格路径会让 javac @argfile 解析失败，故所有编译中间产物放到纯英文路径 E:/android-build/work
 set -e
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-# Windows Git Bash 下把 /c/... 转成 C:/... 形式，供 javac 等原生程序使用
-if command -v cygpath >/dev/null 2>&1; then
-  HERE="$(cygpath -m "$HERE")"
-fi
-
-APP="$HERE/app"
-BUILD_E="${BUILD_DIR:-$HERE/build-work}"
+BUILD_E="E:/android-build"
+APP="E:/文档/SynologyDrive/AI coding/AlphaPi/骑行投屏/android/app"
 WORK="$BUILD_E/work"
 OUT="$WORK/out"
-JDK="${JAVA_HOME:?请先设置 JAVA_HOME 指向 JDK 17}"
-SDK="${ANDROID_HOME:?请先设置 ANDROID_HOME 指向 Android SDK}"
-PY="${PYTHON:-python3}"
-command -v "$PY" >/dev/null 2>&1 || PY=python
+PY="D:/Program Files (x86)/python3/python.exe"
 
+JDK="$BUILD_E/tools/jdk-17.0.13+11"
+SDK="$BUILD_E/sdk"
 PLATFORM="$SDK/platforms/android-34"
 BUILDTOOLS="$SDK/build-tools/34.0.0"
 
-echo "APP=$APP"
 echo "JDK=$JDK"
 echo "PLATFORM=$PLATFORM"
 echo "WORK=$WORK"
@@ -44,10 +23,20 @@ rm -rf "$WORK"
 mkdir -p "$WORK/src" "$OUT/classes" "$OUT/gen" "$OUT/dex" "$OUT/apk"
 cp -r "$APP/src/main/java/." "$WORK/src/"
 cp "$APP/src/main/AndroidManifest.xml" "$WORK/AndroidManifest.xml"
+# v3.24：res/xml/accessibility_config.xml（无障碍服务 canTakeScreenshot 声明）需要编译进 APK
+if [ -d "$APP/src/main/res" ]; then
+    cp -r "$APP/src/main/res" "$WORK/res"
+fi
 
 # 1. aapt2 link：文本 manifest -> 合法二进制 AndroidManifest.xml，生成基础 APK + R.java
+RES_ARGS=""
+if [ -d "$WORK/res" ] && [ -n "$(find "$WORK/res" -type f 2>/dev/null)" ]; then
+    "$BUILDTOOLS/aapt2.exe" compile --dir "$WORK/res" -o "$OUT/res.zip"
+    RES_ARGS="$OUT/res.zip"
+fi
 "$BUILDTOOLS/aapt2.exe" link \
     -o "$OUT/apk/base.apk" \
+    $RES_ARGS \
     -I "$PLATFORM/android.jar" \
     --manifest "$WORK/AndroidManifest.xml" \
     --java "$OUT/gen" \
@@ -61,21 +50,22 @@ find "$OUT/gen" -name "R.java" >> "$OUT/sources.txt"
 "$JDK/bin/javac.exe" -encoding UTF-8 -source 11 -target 11 \
     -classpath "$PLATFORM/android.jar" \
     -d "$OUT/classes" @"$OUT/sources.txt"
-cd "$HERE"
+cd -
 
 # 3. d8 转 dex（直接调主类，绕开 .bat 的 JAVA_HOME 问题）
 "$JDK/bin/java.exe" -cp "$BUILDTOOLS/lib/d8.jar" com.android.tools.r8.D8 \
     --lib "$PLATFORM/android.jar" \
     --min-api 21 --output "$OUT/dex" $(find "$OUT/classes" -name "*.class")
 
-# 4. 把 classes.dex 塞进基础 APK（Python zipfile，不依赖 zip 命令）
-"$PY" - "$OUT/apk/base.apk" "$OUT/dex/classes.dex" <<'PYEOF'
-import sys, zipfile
-apk, dex = sys.argv[1], sys.argv[2]
+# 4. 把 classes.dex 塞进基础 APK（Python zipfile，环境无 zip 命令）
+"$PY" -c "
+import zipfile
+apk = r'$OUT/apk/base.apk'
+dex = r'$OUT/dex/classes.dex'
 with zipfile.ZipFile(apk, 'a', zipfile.ZIP_DEFLATED) as z:
     z.write(dex, 'classes.dex')
 print('dex added')
-PYEOF
+"
 
 # 5. zipalign 对齐
 "$BUILDTOOLS/zipalign.exe" -f 4 "$OUT/apk/base.apk" "$OUT/unsigned.apk"

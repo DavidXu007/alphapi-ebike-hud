@@ -256,6 +256,8 @@ public class AmapReceiver extends BroadcastReceiver {
                     // 这期间清灯会把黄灯 3→2→1 打断成 "--"，直接忽略，让黄灯走完。
                     if (BridgeState.isYellowInferring()) {
                         nClearIgnored++;
+                        // v3.24：空列表 CLEAR 说明高德此刻没在给新颜色 → 若在等换相确认，作废
+                        BridgeState.rejectPhasePending("clear-ignored");
                         CapsuleLog.note(context, "60073 CLEAR IGNORED (yellow-infer) countdown="
                                 + BridgeState.currentCountdown() + " clearLights=" + clearSignal
                                 + " lightsCount=" + lightsCount
@@ -270,6 +272,7 @@ public class AmapReceiver extends BroadcastReceiver {
                     // 红色 "--" 又被打回灰色 "--"。起步后 tickLightLocked 会自动退回灰 "--"。
                     if (BridgeState.isRedWaiting()) {
                         nClearIgnored++;
+                        BridgeState.rejectPhasePending("clear-ignored");
                         CapsuleLog.note(context, "60073 CLEAR IGNORED (red-wait) countdown="
                                 + BridgeState.currentCountdown() + " clearLights=" + clearSignal
                                 + " lightsCount=" + lightsCount
@@ -282,6 +285,7 @@ public class AmapReceiver extends BroadcastReceiver {
                     int remain = BridgeState.currentCountdown();
                     if (remain > CLEAR_GUARD_SEC) {
                         nClearIgnored++;
+                        BridgeState.rejectPhasePending("clear-ignored");
                         CapsuleLog.note(context, "60073 CLEAR IGNORED countdown=" + remain
                                 + " (>=" + CLEAR_GUARD_SEC + "s, transient empty-list glitch)"
                                 + " clearLights=" + clearSignal + " lightsCount=" + lightsCount

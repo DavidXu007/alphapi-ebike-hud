@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_desc">EbikeBridge 采集：读取屏幕上的导航/灵动岛文字，并定期截图记录高德导航界面（红绿灯读秒）。</string>
+</resources>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v3.24：无障碍服务静态配置。代码里 onServiceConnected 仍会动态 setServiceInfo 调整事件/标志，
+     但「能截图」能力(CAPABILITY_CAN_TAKE_SCREENSHOT)只能由这里的 android:canTakeScreenshot 声明。 -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowContentChanged|typeWindowsChanged|typeWindowStateChanged|typeNotificationStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:notificationTimeout="300"
+    android:description="@string/a11y_desc" />

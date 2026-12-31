@@ -119,6 +119,15 @@ public final class CapsuleLog {
         }
     }
 
+    /** v3.24：手动清空采集日志（删文件，下次写入自动重建）。@return 清空前的字节数 */
+    public static synchronized long clear(Context c) {
+        File f = file(c);
+        long len = f.exists() ? f.length() : 0;
+        if (f.exists()) f.delete();
+        lastBlock = null;
+        return len;
+    }
+
     /** 读取日志尾部，供界面查看 / 分享。 */
     public static synchronized String read(Context c, int maxChars) {
         File f = file(c);
@@ -192,14 +201,14 @@ public final class CapsuleLog {
             body = "# EbikeBridge 采集日志\n\n"
                     + "- 导出时间：" + when + "\n"
                     + "- 原始大小：" + size + " 字节" + (empty ? "（空）" : "") + "\n"
-                    + "- App 版本：v3.23\n\n"
+                    + "- App 版本：v3.24\n\n"
                     + "## 诊断速查\n\n```\n" + GUIDE + "```\n\n"
                     + "## 日志正文\n\n```\n" + raw + "\n```\n";
         } else {
             body = "EbikeBridge 采集日志\n"
                     + "导出时间：" + when + "\n"
                     + "原始大小：" + size + " 字节" + (empty ? "（空）" : "") + "\n"
-                    + "App 版本：v3.23\n\n"
+                    + "App 版本：v3.24\n\n"
                     + "================ 诊断速查 ================\n"
                     + GUIDE
                     + "\n================ 日志正文 ================\n"
@@ -246,7 +255,20 @@ public final class CapsuleLog {
 
     /** 打开日志时置顶的「怎么读」提示，避免骑完面对一堆字段不知道该看哪行。 */
     private static final String GUIDE =
-            "【诊断速查 v3.23】\n"
+            "【诊断速查 v3.24】\n"
+            + "★ 12-31 v3.24（依据 12-31 早 08:15~08:17 实骑：绿灯剩 7 秒时来一帧孤立「红 30」被立即采纳，之后 51 秒无 60073，红灯没走完就 --，直到 08:17:00 来绿 63 才恢复；只动 App，板端 v4.9 不动）：\n"
+            + "· 异色早换相候补：主灯颜色变了但旧相位还剩 >3 秒（且不是黄灯推演中）先不跳，仍按旧相位墙钟递减，记「换相候补」：\n"
+            + "  'CD PHASE-PEND light 2→1 7→30 (早换相先不跳，等下一帧一致; 300ms)'=发起候补(快照尾部 phPend=1)；\n"
+            + "  'CD PHASE(确认) light 2→1 7→30 观察626ms/2帧'=下一帧同色且秒数按候补推算差<=2、距首帧>=300ms → 才真换相；\n"
+            + "  'CD PHASE-REJECT cand=1/30 因clear-ignored作废' / 'CD PHASE-REJECT light=.. cand=../.. frame=.. 观察Nms' / 'CD PHASE-REJECT cand=../.. 旧相位到期未确认' / '因清灯作废'=候补作废；\n"
+            + "  期间空列表 CLEAR（含被守卫挡下的）一律作废候补；旧值<=3 秒到点换相、黄灯推演后的红灯帧仍立即采纳（日志照旧 'CD COLOR'）；\n"
+            + "  左转小字不做候补（照 v3.23 约定：高德给左转就照实立即显示）；LSTAT 新增 phaseStart/phaseOk/phaseRej；\n"
+            + "· 屏幕截图采集（Android 11+，无障碍服务里）：高德在前台且亮屏时每 2 秒截一张导航界面，存\n"
+            + "  /sdcard/Android/data/com.ebike.bridge/files/shots/shot_yyyyMMdd-HHmmss-SSS.jpg（长边<=1280，JPEG，上限 6000 张/300MB 自动删旧）；\n"
+            + "  日志里对应 'A11Y SHOT ok shot_....jpg 576x1280 #N'；失败节流记 'A11Y SHOT FAIL ...'；非高德前台记 'A11Y SHOT skip ...'；\n"
+            + "  用途：对照「高德屏幕高亮的当前灯」与广播/板子显示（12-31 早 08:16 屏幕已高亮红灯但广播 51 秒没来）；\n"
+            + "  App ④ → 导出 → 「导出屏幕截图 .zip」→ 下载/EbikeBridge/EbikeBridge-shots-时间.zip；\n"
+            + "  若日志出现 '屏幕截图采集未启用'：需 Android 11+，并把 设置→无障碍 里的 EbikeBridge 关掉再打开一次（重新读取 canTakeScreenshot 配置）；\n"
             + "★ 12-30 夜补丁（20:28 日志：室内「获取位置中」仍显示虚拟速度 15/16、无等待占位；只动 App，板端 v4.9 不动）：\n"
             + "· 原因①：高德室内未定位时也会发 10001 TYPE=2（CUR_ROAD_NAME=\"\"、CUR_SPEED=0、CAR_DIRECTION=旧方位），旧版当成真数据 1 秒就 WAIT 结束 →\n"
             + "  现在 TYPE=2 必须路名非空才算真漫游（TYPE 0/1 导航/模拟导航照旧直接算真），否则继续等待占位：\n"

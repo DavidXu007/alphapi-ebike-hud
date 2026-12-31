@@ -121,7 +121,7 @@ public class MainActivity extends Activity {
 
         // 数据源 D（试验）：vivo 隔离了灵动岛胶囊通知，改试无障碍读 SystemUI 文字
         Button a11y = new Button(this);
-        a11y.setText("⑤ 开启无障碍（读灵动岛文字，试验）");
+        a11y.setText("⑤ 开启无障碍（读灵动岛文字 + 骑行自动截图抓灯）");
         a11y.setOnClickListener(v -> {
             try {
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
@@ -136,13 +136,18 @@ public class MainActivity extends Activity {
         wifiSetup.setText("⑥ 板子配网（写手机热点名称/密码）");
         wifiSetup.setOnClickListener(v -> WifiSetupDialog.show(this));
 
+        // v3.24：清理采集日志/截图，防止长期占用存储
+        Button cleanup = new Button(this);
+        cleanup.setText("⑦ 清理日志 / 截图（腾存储）");
+        cleanup.setOnClickListener(v -> showCleanupDialog());
+
         status = new TextView(this);
         status.setTextSize(14);
         status.setPadding(0, 24, 0, 0);
 
         android.widget.LinearLayout root = new android.widget.LinearLayout(this);
         root.setOrientation(android.widget.LinearLayout.VERTICAL);
-        root.setPadding(24, 40, 24, 24);
+        root.setPadding(24, 40, 24, 64);
         root.addView(ipEdit);
         root.addView(portEdit);
         root.addView(save);
@@ -153,8 +158,17 @@ public class MainActivity extends Activity {
         root.addView(logBtn);
         root.addView(a11y);
         root.addView(wifiSetup);
+        root.addView(cleanup);
         root.addView(status);
-        setContentView(root);
+        // v3.24：内容多了（截图状态等）小屏显示不全，整页包进 ScrollView 可上下滑动
+        ScrollView pageScroll = new ScrollView(this);
+        pageScroll.setFillViewport(true);
+        pageScroll.addView(root);
+        setContentView(pageScroll);
+
+        // v3.24：启动时静默清理 7 天前的旧截图（正常骑完当天就会导出分析，更旧的不会再需要）
+        final android.content.Context ctx = this;
+        new Thread(() -> ScreenShotLog.deleteOlderThan(ctx, 7 * 86400000L)).start();
 
         // 通知权限(Android 13+) + 定位权限(GPS 车速/方位)，一次申请
         java.util.ArrayList<String> need = new java.util.ArrayList<>();
@@ -213,12 +227,69 @@ public class MainActivity extends Activity {
                 + "板子 IP：" + ip + "（开机上报后自动更新）\n"
                 + "最新导航：" + BridgeState.lastTitle + "\n"
                 + "无障碍采集：" + (a11yEnabled() ? "已开启 ✓" : "未开启 ← 点⑤") + "\n"
-                + "采集日志：" + CapsuleLog.size(this) + " 字节\n\n"
+                + "屏幕截图：" + ScreenShotLog.count(this) + " 张 / "
+                + String.format(java.util.Locale.US, "%.1f", ScreenShotLog.bytes(this) / 1048576.0) + " MB"
+                + (a11yEnabled() ? "（高德在前台时每 2 秒一张）" : "") + "\n"
+                + "采集日志：" + CapsuleLog.size(this) + " 字节\n"
+                + "清理存储：点⑦（删截图/清日志，7 天前旧截图自动清）\n\n"
                 + "使用：热点常开 → 高德开始导航或巡航（可留后台）→ 板子开机。\n"
                 + "换手机/改热点密码：点⑥在 APP 内给板子重新配网。\n"
                 + "本机高德不发标准广播，数据来自导航通知 + GPS。\n"
                 + "骑行抓数据：点④查看日志，可导出 txt/md 到「下载/EbikeBridge/」，或插电脑 adb pull "
                 + "/sdcard/Android/data/com.ebike.bridge/files/capsule.log");
+    }
+
+    /** v3.24：清理采集日志 / 截图，防止长期占用存储。 */
+    private void showCleanupDialog() {
+        long logB = CapsuleLog.size(this);
+        int shots = ScreenShotLog.count(this);
+        long shotB = ScreenShotLog.bytes(this);
+        String msg = "采集日志：" + (logB / 1024) + " KB"
+                + "（超 1MB 自动截尾，保留最近 400KB，不删也不会涨到很大）\n\n"
+                + "屏幕截图：" + shots + " 张 / "
+                + String.format(java.util.Locale.US, "%.1f", shotB / 1048576.0) + " MB"
+                + "（上限 300MB 自动删最旧；打开本页时自动清理 7 天前的旧图）";
+        final String[] items = {
+                "删除 3 天前的截图（保留最近 3 天）",
+                "删除全部截图",
+                "清空采集日志（重新开始记）"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("清理日志 / 截图")
+                .setMessage(msg)
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        int n = ScreenShotLog.deleteOlderThan(this, 3 * 86400000L);
+                        Toast.makeText(this, "已删除 " + n + " 张 3 天前的截图", Toast.LENGTH_SHORT).show();
+                        refreshStatus();
+                    } else if (which == 1) {
+                        int n = ScreenShotLog.count(this);
+                        new AlertDialog.Builder(this)
+                                .setTitle("确认删除全部截图")
+                                .setMessage("将删除全部 " + n + " 张截图，不可恢复。\n还没导出的话请先到④导出 zip。")
+                                .setPositiveButton("删除", (d2, w2) -> {
+                                    Toast.makeText(this, "已删除 "
+                                            + ScreenShotLog.clearAll(this) + " 张截图", Toast.LENGTH_SHORT).show();
+                                    refreshStatus();
+                                })
+                                .setNegativeButton("取消", null)
+                                .show();
+                    } else {
+                        new AlertDialog.Builder(this)
+                                .setTitle("确认清空采集日志")
+                                .setMessage("将清空采集日志（当前 " + (CapsuleLog.size(this) / 1024)
+                                        + " KB），清空前建议先到④导出留档。")
+                                .setPositiveButton("清空", (d2, w2) -> {
+                                    CapsuleLog.clear(this);
+                                    Toast.makeText(this, "采集日志已清空，重新开始记", Toast.LENGTH_SHORT).show();
+                                    refreshStatus();
+                                })
+                                .setNegativeButton("取消", null)
+                                .show();
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
     }
 
     /** 骑行后查看落盘的采集日志（出门不用带电脑，日志已自动写到手机文件）。 */
@@ -243,14 +314,41 @@ public class MainActivity extends Activity {
     /** v3.20：选导出格式（.txt 纯文本 / .md Markdown），存到手机本地。 */
     private void chooseExportFormat() {
         final String[] items = {
-                "导出为 .txt（纯文本）",
-                "导出为 .md（Markdown，带速查标题）"
+                "导出日志为 .txt（纯文本）",
+                "导出日志为 .md（Markdown，带速查标题）",
+                "导出屏幕截图 .zip（v3.24，骑行时自动截的高德界面）"
         };
         new AlertDialog.Builder(this)
-                .setTitle("导出采集日志")
-                .setItems(items, (d, which) -> doExportCapsuleLog(which == 1))
+                .setTitle("导出采集日志 / 截图")
+                .setItems(items, (d, which) -> {
+                    if (which == 2) doExportShots(); else doExportCapsuleLog(which == 1);
+                })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /** v3.24：把 shots/ 里的截图打包导出（文件多时放后台线程，避免卡界面）。 */
+    private void doExportShots() {
+        final int n = ScreenShotLog.count(this);
+        if (n == 0) {
+            Toast.makeText(this, "还没有截图：需开启无障碍⑤，且高德导航在前台", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "正在打包 " + n + " 张截图…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                final String where = ScreenShotLog.exportZip(MainActivity.this);
+                runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("已导出截图")
+                        .setMessage("保存位置：\n" + where
+                                + "\n\n把 zip 发给助手即可与采集日志对照分析。")
+                        .setPositiveButton("好", null)
+                        .show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                        "导出失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
     }
 
     private void doExportCapsuleLog(boolean md) {

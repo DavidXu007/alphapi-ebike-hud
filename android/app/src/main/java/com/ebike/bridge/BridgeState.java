@@ -110,6 +110,27 @@ public class BridgeState {
     private static int nxPendHits = 0;
     /** v3.23 统计：候补发起/确认/作废、绿灯→黄灯推断次数。 */
     private static int stPendStart, stPendOk, stPendRej, stYellow;
+
+    /**
+     * v3.24（12-31 早 08:16 实骑日志）：异色「早换相」先当候补，下一帧一致才认。
+     * 现象：绿灯还剩 7 秒时高德突然来一帧孤立的「红 30（左转+直行）」，旧逻辑按异色大跳变
+     * 立即采纳（CD COLOR 2→1 7→30），板子挂了整段假的红 30；下一帧却是空列表 CLEAR，
+     * 之后 51 秒没有 60073，直到 08:17:00 来「绿 63」才和屏幕一致（中间板子 -- 51 秒）。
+     * 现在：旧相位还剩 >3 秒（且不是黄灯推演中）时颜色变了，不立即切，记作「换相候补」：
+     *   - 显示继续按旧相位墙钟递减；
+     *   - 后续帧同色、秒数按候补推算差<=ROUND_MATCH_TOL、且距首帧 >=PHASE_CONFIRM_MS → 确认真换相；
+     *   - 期间来空列表 CLEAR / 旧颜色帧 / 对不上号的帧 → 候补作废；
+     *   - 旧相位走到 0 仍未确认 → 候补丢弃，照旧走黄灯推演 / 到期清空。
+     * 正常到点换相（旧值<=3 秒）与黄灯推演后的红灯帧仍立即采纳（日志仍为 CD COLOR）。
+     */
+    private static final long PHASE_CONFIRM_MS = 300;
+    private static boolean phasePend = false;
+    private static int phasePendLight = -1;
+    private static int phasePendCd = -1;
+    private static long phasePendAt = 0;
+    private static int phasePendHits = 0;
+    /** v3.24 统计：换相候补发起/确认/作废。 */
+    private static int stPhaseStart, stPhaseOk, stPhaseRej;
     /** v3.22 日志里 CD BLOCK stale 在持续 +2 时会每帧刷屏，限到 5 秒/或 delta 变化才记。 */
     private static long lastBlkLogAt = 0;
     private static int lastBlkDelta = 999;
@@ -197,6 +218,11 @@ public class BridgeState {
         nxPendLight = -1;
         nxPendAt = 0;
         nxPendHits = 0;
+        phasePend = false;
+        phasePendLight = -1;
+        phasePendCd = -1;
+        phasePendAt = 0;
+        phasePendHits = 0;
         lastBlkLogAt = 0;
         lastBlkDelta = 999;
         waiting = true;
@@ -339,6 +365,13 @@ public class BridgeState {
             roundPendCd = -1;
             nxPend = false;
             nxPendCd = -1;
+            // v3.24：清灯时换相候补一并作废（高德这次给的是空列表，不是新颜色）
+            if (phasePend) {
+                ev("CD PHASE-REJECT 因清灯作废 cand=" + phasePendLight + "/" + phasePendCd);
+                stPhaseRej++;
+            }
+            phasePend = false;
+            phasePendCd = -1;
             lastLightOffAt = System.currentTimeMillis();
             lastRxAt = System.currentTimeMillis();
             lastSource = source;
@@ -468,6 +501,19 @@ public class BridgeState {
         return lastRebaseLight == 1 && lightBaseCd < 0 && "1".equals(values.get("light"));
     }
 
+    /**
+     * v3.24：高德发来空列表 CLEAR（含被守卫挡下的误报）→ 说明它此刻并没有在给新颜色，
+     * 换相候补直接作废（下一帧真换了颜色会重新发起候补）。
+     */
+    public static synchronized void rejectPhasePending(String why) {
+        if (!phasePend) return;
+        ev("CD PHASE-REJECT cand=" + phasePendLight + "/" + phasePendCd + " 因" + why + "作废");
+        phasePend = false;
+        phasePendCd = -1;
+        stPhaseRej++;
+        lastDecision = "phase-rej " + why;
+    }
+
     /** v3.23：车速<=5km/h 视为停车等灯（speed 未知/-1 一律按不在停车处理）。 */
     private static boolean stoppedLocked() {
         try {
@@ -503,6 +549,13 @@ public class BridgeState {
         if (lightBaseCd >= 0 && lightBaseAt > 0) {
             int cur = lightBaseCd - (int) ((now - lightBaseAt) / 1000);
             if (cur <= 0) {
+                // v3.24：旧相位到期仍未确认的异色换相候补 → 丢弃（不采纳）
+                if (phasePend) {
+                    ev("CD PHASE-REJECT cand=" + phasePendLight + "/" + phasePendCd + " 旧相位到期未确认");
+                    stPhaseRej++;
+                    phasePend = false;
+                    phasePendCd = -1;
+                }
                 int pendRem = -1;
                 if (roundPend && roundPendLight == lastRebaseLight) {
                     pendRem = roundPendCd - (int) ((now - roundPendAt) / 1000);
@@ -711,6 +764,44 @@ public class BridgeState {
             return;
         }
         int delta = newCd - cur;
+        // 2.4) v3.24：异色早换相候补 —— 观察中；来帧与候补一致（同色、秒数对得上、间隔够）才确认为真换相
+        if (phasePend) {
+            int expect = phasePendCd - (int) ((now - phasePendAt) / 1000);
+            boolean sameColor = (newLight == phasePendLight);
+            boolean match = sameColor && Math.abs(newCd - expect) <= ROUND_MATCH_TOL;
+            if (match && now - phasePendAt >= PHASE_CONFIRM_MS) {
+                phasePendHits++;
+                int oldLight = lastRebaseLight;
+                phasePend = false;
+                lastRebaseLight = newLight;
+                lightBaseCd = newCd;
+                lightBaseAt = now;
+                values.put("countdown", String.valueOf(newCd));
+                values.put("light", String.valueOf(newLight));
+                stAccPhase++;
+                stPhaseOk++;
+                ev("CD PHASE(确认) light " + oldLight + "→" + newLight + " " + cur + "→" + newCd
+                        + " 观察" + (now - phasePendAt) + "ms/" + phasePendHits + "帧");
+                startTrace(now);
+                lastDecision = "phase-ok " + oldLight + "→" + newLight + " " + cur + "→" + newCd;
+                return;
+            }
+            if (match) {
+                // 同色且秒数对得上，但距首帧太近（同一次刷新的连发帧）→ 继续等，显示保持旧相位
+                phasePendHits++;
+                values.put("countdown", String.valueOf(cur));
+                values.put("light", String.valueOf(lastRebaseLight));
+                lastDecision = "phase-pend-wait " + phasePendLight + " " + phasePendCd;
+                return;
+            }
+            // 对不上号（旧颜色继续 / 别的颜色 / 别的秒数）→ 候补作废，本帧按现有规则继续处理
+            ev("CD PHASE-REJECT light=" + newLight + " cand=" + phasePendLight + "/" + phasePendCd
+                    + " frame=" + newCd + " 观察" + (now - phasePendAt) + "ms");
+            stPhaseRej++;
+            phasePend = false;
+            phasePendCd = -1;
+            startTrace(now);
+        }
         // 2.5) v3.23：大跳变候补观察（先不跳，4 秒稳定才正式切换）
         if (roundPend) {
             int expect = roundPendCd - (int) ((now - roundPendAt) / 1000);
@@ -790,6 +881,22 @@ public class BridgeState {
         // 4) 异色：秒数明显变化才认作真换相；差在 ±4 内判为颜色噪声/重复帧
         if (delta >= LIGHT_STEP_UP_TOL || delta <= -3) {
             int old = lastRebaseLight;
+            // v3.24：早换相（旧相位还剩 >3 秒，且不是黄灯推演中）不立即切，先当换相候补
+            if (cur > 3 && old != 3) {
+                phasePend = true;
+                phasePendLight = newLight;
+                phasePendCd = newCd;
+                phasePendAt = now;
+                phasePendHits = 1;
+                values.put("countdown", String.valueOf(cur));
+                values.put("light", String.valueOf(old));
+                stPhaseStart++;
+                ev("CD PHASE-PEND light " + old + "→" + newLight + " " + cur + "→" + newCd
+                        + " (早换相先不跳，等下一帧一致; " + PHASE_CONFIRM_MS + "ms)");
+                startTrace(now);
+                lastDecision = "phase-pend " + old + "→" + newLight + " " + cur + "→" + newCd;
+                return;
+            }
             lastRebaseLight = newLight;
             lightBaseCd = newCd;
             lightBaseAt = now;
@@ -939,6 +1046,7 @@ public class BridgeState {
         // 4) 异色：明显变化才认
         if (delta >= LIGHT_STEP_UP_TOL || delta <= -3) {
             int old = lastRebaseNextLight;
+            // 左转小字按 v3.23 约定照实立即显示，不做早换相候补
             lastRebaseNextLight = newLight;
             nextBaseCd = newCd;
             nextBaseAt = now;
@@ -971,10 +1079,13 @@ public class BridgeState {
                 + " pendStart=" + stPendStart + " pendOk=" + stPendOk + " pendRej=" + stPendRej
                 + " yellow=" + stYellow + " waitEnd=" + stWaitEnd
                 + " redWait=" + stRedWait
+                // v3.24：异色早换相候补 发起/确认/作废
+                + " phaseStart=" + stPhaseStart + " phaseOk=" + stPhaseOk + " phaseRej=" + stPhaseRej
                 + " " + base + " " + nb + " last=[" + lastDecision + "]";
         stAccNew = 0; stOnAfterOff = 0; stAccDown = 0; stAccRound = 0;
         stAccPhase = 0; stBlkStale = 0; stBlkColor = 0; stExpire = 0;
         stPendStart = 0; stPendOk = 0; stPendRej = 0; stYellow = 0; stWaitEnd = 0; stRedWait = 0;
+        stPhaseStart = 0; stPhaseOk = 0; stPhaseRej = 0;
         return s;
     }
 
@@ -1004,7 +1115,8 @@ public class BridgeState {
                 + " amap=" + amapAgeSecLocked()
                 // v3.23：wait=1 板子当前显示「等待进入漫游状态」占位；pend=候补观察中
                 + " wait=" + (waiting ? 1 : 0)
-                + (roundPend ? " pend=1" : "");
+                + (roundPend ? " pend=1" : "")
+                + (phasePend ? " phPend=1" : "");
     }
 
     /** 每分钟落盘一条真实发出的 UDP 帧，骑完不用猜板子收到了什么。 */
