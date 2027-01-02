@@ -10,6 +10,8 @@
 
 > **直接下载安装包**：到 [Releases](https://github.com/DavidXu007/alphapi-ebike-hud/releases/latest) 下载 `EbikeBridge-v3.24.apk`（手机 App）和 `alphapi-ebike-hud-firmware-v4.9.zip`（板端固件 + 一键安装脚本）。
 
+[可选界面 Ride A5.1](ride-a5/README.md) 支持昼夜切换，导航时按转向匹配信号灯读秒。可先查看[右转画面对照](ride-a5/images/compare.png)和[昼夜动图](ride-a5/images/ride.gif)。默认安装流程保持不变。
+
 ---
 
 ## 由来
